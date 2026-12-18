@@ -1,0 +1,979 @@
+diff --git a/src/renderer/vulkan/controller_input.cpp b/src/renderer/vulkan/controller_input.cpp
+index e155bd6..d531d89 100644
+--- a/src/renderer/vulkan/controller_input.cpp
++++ b/src/renderer/vulkan/controller_input.cpp
+@@ -3,6 +3,8 @@
+ #include <cmath>
+ #include "../../runtime/xr_settings.h"
+ #include <stdexcept>
++extern "C" int host_gun_empty(int player);   // host_sdl.c: the game's magazine is empty
++extern "C" void host_gun_shake(int player);  // host_sdl.c: the gun was shaken (a game hook reads it)
+ namespace lindbergh::vk {
+ ControllerInput::ControllerInput(ControllerSettings settings):settings_(settings)
+ {
+@@ -36,16 +38,40 @@ std::array<ControllerHaptic,2> ControllerInput::update(const StereoScene &scene,
+                 for(float v:next.ray[pl].origin)if(!std::isfinite(v))next.valid[pl]=0;
+                 for(float v:next.ray[pl].direction)if(!std::isfinite(v))next.valid[pl]=0;
+             }
++            if(sample.valid[hand]&&!frame.blocked) {
++                // A shake of the gun, as the cabinet's accelerometer sees one:
++                // the hand's swing turning back on itself, two turns within
++                // 0.6 s (aiming never does that). Each turn after that is one
++                // short pulse, so a grab's "shake it off" counts every swing.
++                struct Shake{float p[3],v[3],dir[3];int64_t t=0,turns[2]{};bool moving=false;};
++                static Shake shake[2];auto &s=shake[pl];const auto &pos=sample.pose[hand].position;
++                const double dt=s.t?double(time-s.t)*1e-9:0;
++                if(dt>0&&dt<.1) {
++                    float speed=0;
++                    for(int i=0;i<3;++i){s.v[i]=.5f*s.v[i]+.5f*float((pos[i]-s.p[i])/dt);speed+=s.v[i]*s.v[i];}
++                    speed=std::sqrt(speed);
++                    if(speed>.7f) {
++                        float dot=0;for(int i=0;i<3;++i)dot+=s.v[i]*s.dir[i];
++                        if(!s.moving||dot<0) {
++                            if(s.moving&&s.turns[1]&&time-s.turns[1]<600000000LL)host_gun_shake(pl);
++                            s.turns[1]=s.turns[0];s.turns[0]=time;
++                        }
++                        for(int i=0;i<3;++i)s.dir[i]=s.v[i];s.moving=true;
++                    } else if(speed<.3f)s.moving=false;   // a stop ends the swing
++                } else s=Shake{};
++                for(int i=0;i<3;++i)s.p[i]=pos[i];s.t=time;
++            }
+             const bool firing=frame.trigger[hand]&&frame.aimed[pl]&&!frame.blocked;
+             if(firing&&!controls_.prev_trigger[hand])fire_start_[pl]=time;
+             const float phase=firing?std::fmod(float((time-fire_start_[pl])/1000000)/100.f,1.f):1.f;
+-            if(firing&&phase<fire_phase_[pl])haptics[hand]={.7f,35};
++            if(firing&&phase<fire_phase_[pl]&&!host_gun_empty(pl))haptics[hand]={.7f,35};  // no recoil from a dry gun
+             if(frame.trigger[hand]&&!frame.aimed[pl]&&!controls_.prev_trigger[hand]&&!frame.blocked)haptics[hand]={.3f,40};
+             auto &f=overlay_[pl];f.gun_valid=next.valid[pl];f.p2=pl;
+             if(f.gun_valid) {
+                 std::copy(sample.pose[hand].orientation.begin(),sample.pose[hand].orientation.end(),f.gun_q);
+                 std::copy(sample.pose[hand].position.begin(),sample.pose[hand].position.end(),f.gun_p);
+-                f.recoil=firing?.018f*(1-phase)*(1-phase):0;f.flash=firing&&phase<.35f;
++                const bool live=firing&&!host_gun_empty(pl);
++                f.recoil=live?.018f*(1-phase)*(1-phase):0;f.flash=live&&phase<.35f;
+                 const float tip[]={0,-.006f,-.26f};float muzzle[3];
+                 lg_stereo_rotate(f.gun_q,tip,muzzle);
+                 float reach=5;
+diff --git a/src/renderer/vulkan/controller_input.hpp b/src/renderer/vulkan/controller_input.hpp
+index 6281e7a..f120558 100644
+--- a/src/renderer/vulkan/controller_input.hpp
++++ b/src/renderer/vulkan/controller_input.hpp
+@@ -11,6 +11,7 @@ struct ControllerSettings {
+ };
+ struct ControllerSample {
+     std::array<StereoPose,2> pose;std::array<int,2> valid{};LgXrControlFrame buttons{};int menu=0;unsigned extra_held=0;int extra_coins=0;
++    std::array<float,2> thumb_y{};   // thumbstick up/down per hand: the 3D depth
+ };
+ struct ControllerSnapshot {
+     bool dual=false;std::array<StereoRay,2> ray;std::array<int,2> valid{};
+diff --git a/src/renderer/vulkan/device.cpp b/src/renderer/vulkan/device.cpp
+index 68482c7..8fe9bcf 100644
+--- a/src/renderer/vulkan/device.cpp
++++ b/src/renderer/vulkan/device.cpp
+@@ -63,6 +63,7 @@ Capabilities query_capabilities(VkPhysicalDevice physical)
+     out.density_map_non_subsampled = density.fragmentDensityMapNonSubsampledImages;
+     out.shading_rate = rate.attachmentFragmentShadingRate;
+     out.texture_compression_bc = features.features.textureCompressionBC;
++    out.sampler_anisotropy = features.features.samplerAnisotropy;
+     out.load_store_none = extension(ext, VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+     out.image_view_format_swizzle = !portable || portability.imageViewFormatSwizzle;
+     return out;
+@@ -173,6 +174,7 @@ std::unique_ptr<Device> Device::create(const DeviceOptions &options)
+     }
+     VkPhysicalDeviceFeatures core{};
+     core.textureCompressionBC = out->capabilities.texture_compression_bc;
++    core.samplerAnisotropy = out->capabilities.sampler_anisotropy;
+     device.pEnabledFeatures = &core;
+     device.pNext = &views;
+     device.queueCreateInfoCount = 1;
+diff --git a/src/renderer/vulkan/device.hpp b/src/renderer/vulkan/device.hpp
+index 2a669af..1e1c065 100644
+--- a/src/renderer/vulkan/device.hpp
++++ b/src/renderer/vulkan/device.hpp
+@@ -15,6 +15,7 @@ struct Capabilities {
+     VkPhysicalDeviceProperties properties{};
+     bool multiview = false;
+     bool texture_compression_bc = false;
++    bool sampler_anisotropy = false;
+     bool image_view_format_swizzle = true; // core Vulkan; optional on portability devices
+     bool density_map = false;
+     bool density_map_non_subsampled = false;
+diff --git a/src/renderer/vulkan/overlay.cpp b/src/renderer/vulkan/overlay.cpp
+index fc11ccd..026174b 100644
+--- a/src/renderer/vulkan/overlay.cpp
++++ b/src/renderer/vulkan/overlay.cpp
+@@ -120,7 +120,7 @@ void Overlay::draw(VkCommandBuffer cmd,Target &target,const Matrices &views,cons
+ {
+     auto found=targets_.find(&target);if(found==targets_.end())throw std::logic_error("Overlay target was not prepared");
+     auto &bundle=found->second;bool any=false;
+-    for(const auto &f:frames)any|=f.gun_valid&&(f.show_gun||f.beam||f.dot||f.flash);
++    for(const auto &f:frames)any|=(f.gun_valid&&(f.show_gun||f.beam||f.dot||f.flash))||f.box;
+     for(unsigned i=0;i<2;++i)any|=panels[i].visible&&panel_ready_[i];
+     if(!any){if(previous)previous->end();return;}
+     Renderer *active;
+@@ -158,6 +158,16 @@ void Overlay::draw(VkCommandBuffer cmd,Target &target,const Matrices &views,cons
+         active->draw_buffers(&stream,1,4,mvp,raster);
+     };
+     if(panels[0].visible){draw_panel(1);draw_panel(0);} // guns stay over an open menu, with one draw each
++    for(const auto &f:frames) {
++        if(!f.box)continue;
++        // the shootable screen's edges: thin lines, faint, where the laser's
++        // dot lands - past them a shot misses (and the gun can reload there)
++        for(int k=0;k<4;++k) {
++            float q[2][6][5]{};bool visible=false;
++            for(int eye=0;eye<2;++eye)visible|=xo_beam_vertices(q[eye],eyes[eye].data(),f.box_corners[k],f.box_corners[(k+1)%4],.004f)!=0;
++            if(visible)shape(q,{.85f,.9f,1,.35f},0,0,beam_state(),false);
++        }
++    }
+     for(const auto &f:frames) {
+         if(!f.gun_valid)continue;
+         if(f.gun_model<0||f.gun_model>2||f.sight<0||f.sight>2)throw std::invalid_argument("Invalid overlay model/sight");
+diff --git a/src/renderer/vulkan/resources.cpp b/src/renderer/vulkan/resources.cpp
+index cd010ab..9d884c9 100644
+--- a/src/renderer/vulkan/resources.cpp
++++ b/src/renderer/vulkan/resources.cpp
+@@ -318,6 +318,10 @@ Sampler::Sampler(Device &device, SamplerInfo info) : device_(device)
+     create.addressModeU = info.u; create.addressModeV = info.v; create.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+     create.compareEnable = info.compare; create.compareOp = info.compare_op; create.borderColor = info.border;
+     create.minLod = info.min_lod; create.maxLod = info.max_lod;
++    if (info.anisotropy > 1 && device.capabilities.sampler_anisotropy) {
++        create.anisotropyEnable = VK_TRUE;
++        create.maxAnisotropy = std::min(info.anisotropy, device.capabilities.properties.limits.maxSamplerAnisotropy);
++    }
+     check(vkCreateSampler(device.handles.device, &create, nullptr, &sampler_), "texture sampler");
+ }
+ Sampler::~Sampler() { if (sampler_) vkDestroySampler(device_.handles.device, sampler_, nullptr); }
+diff --git a/src/renderer/vulkan/resources.hpp b/src/renderer/vulkan/resources.hpp
+index f51ba63..8f80016 100644
+--- a/src/renderer/vulkan/resources.hpp
++++ b/src/renderer/vulkan/resources.hpp
+@@ -81,6 +81,7 @@ struct SamplerInfo {
+     VkSamplerMipmapMode mip_filter = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+     VkSamplerAddressMode u = VK_SAMPLER_ADDRESS_MODE_REPEAT, v = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+     float min_lod = 0, max_lod = 0;
++    float anisotropy = 0;       // above 1: anisotropic, up to the device's limit
+     bool compare = false;
+     VkCompareOp compare_op = VK_COMPARE_OP_LESS_OR_EQUAL;
+     VkBorderColor border = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+diff --git a/src/renderer/vulkan/settings_panel.cpp b/src/renderer/vulkan/settings_panel.cpp
+index f57c732..d47d507 100644
+--- a/src/renderer/vulkan/settings_panel.cpp
++++ b/src/renderer/vulkan/settings_panel.cpp
+@@ -2,6 +2,7 @@
+ #include "../../runtime/host_stats.h"
+ #include "../../runtime/cabinet_buttons.h"
+ #include <algorithm>
++#include <cmath>
+ #include <cstdio>
+ namespace lindbergh::vk {
+ SettingsPanel::SettingsPanel(int width,int height,const char *title,bool fake):width_(width),height_(height),fake_(fake),
+@@ -34,6 +35,26 @@ unsigned SettingsPanel::update(LgXrSettings &cfg,StereoScene &scene,ControllerIn
+             if(!fake_&&row>=0&&sample.buttons.trigger[h]&&!previous_trigger_[h])effects|=xp_choose(&panel_,&cfg,&hand,row,rates.data(),int(rates.size()));
+         }
+     }
++    // The thumbsticks, kept in vr.cfg. Left: 3D depth - each flick up or
++    // down is 0.1x more or less world scale (head movement and eyes alike).
++    // Right: eye separation - each flick 1.2x more or less, the eyes alone
++    // (the world looks smaller; the HUD keeps the real eyes). A tick on that
++    // hand says it took; a stronger one at a limit.
++    int depth_hand=-1,depth_limit=0;
++    for(int h=0;h<2;++h) {
++        const float y=sample.thumb_y[h];
++        const int dir=y>.7f?1:y<-.7f?-1:(y>-.3f&&y<.3f)?0:previous_thumb_[h];
++        if(cfg.stick3d&&dir&&dir!=previous_thumb_[h]&&!fake_) {
++            float &value=h==0?cfg.scale:cfg.separation;const float before=value;
++            if(h==0)value=std::clamp(std::round((value+.1f*float(dir))*10.f)/10.f,.5f,4.f);
++            else value=std::clamp(std::round((dir>0?value*1.2f:value/1.2f)*100.f)/100.f,.25f,12.f);
++            if(h==1&&std::fabs(value-1)<.06f)value=1;   // a clean 1x on the way through
++            depth_hand=h;depth_limit=value==before;
++            if(!depth_limit){effects|=XP_SAVE|XP_DEPTH_CHANGED;panel_.dirty=1;
++                std::fprintf(stderr,h==0?"[vulkan-xr] 3D depth %.1fx\n":"[vulkan-xr] eye separation %.2fx\n",value);}
++        }
++        previous_thumb_[h]=dir;
++    }
+     // Settings take effect before the cabinet snapshot and overlay are built.
+     // The host performs persistence, refresh, recenter and restart effects.
+     sample.buttons.blocked=blocked||panel_.open;
+@@ -43,12 +64,20 @@ unsigned SettingsPanel::update(LgXrSettings &cfg,StereoScene &scene,ControllerIn
+         auto controls=input.settings();controls.dual=cfg.dual;controls.auto_coins=cfg.auto_coins;controls.left_handed=cfg.left_handed;
+         controls.show_gun=cfg.show_gun;controls.laser=cfg.laser;controls.sight=cfg.sight;
+         input.configure(controls,(effects&XP_HAND_CHANGED)?hand:-1);
+-        if(effects&(XP_SCREEN_CHANGED|XP_HUD_CHANGED)) {
+-            auto camera=scene.settings();camera.screen=cfg.screen;camera.hud_pitch=float(cfg.hud_pitch);scene.configure(camera);
++        if(effects&(XP_SCREEN_CHANGED|XP_HUD_CHANGED|XP_DEPTH_CHANGED)) {
++            auto camera=scene.settings();camera.screen=cfg.screen;camera.hud_pitch=float(cfg.hud_pitch);
++            camera.scale=cfg.scale;camera.forward=cfg.forward;camera.separation=cfg.separation;
++            camera.ui_extra=ui_extra(cfg.ui_distance);scene.configure(camera);
+         }
+     }
+     haptics_=input.update(scene,sample,time,true,false);guns_=input.overlay_frames();
++    {   // the shootable area's wire frame rides on the first gun's frame
++        std::array<std::array<float,3>,4> corners;
++        guns_[0].box=cfg.show_box&&!panel_.open&&scene.screen_corners(corners);
++        if(guns_[0].box)for(int k=0;k<4;++k)for(int i=0;i<3;++i)guns_[0].box_corners[k][i]=corners[k][i];
++    }
+     if(held_toggle)haptics_[off]={.3f,20};
++    if(depth_hand>=0)haptics_[depth_hand]=depth_limit?ControllerHaptic{.6f,60}:ControllerHaptic{.25f,15};
+     if(panel_.open) {
+         draws_[0].visible=true;xp_matrix(&panel_,draws_[0].model.data());
+         for(auto &gun:guns_)if(gun.gun_valid) {
+@@ -73,7 +102,7 @@ unsigned SettingsPanel::update(LgXrSettings &cfg,StereoScene &scene,ControllerIn
+             lg_stats_sample(&stats);stats_since_=now;stats_frames_=0;
+             char lines[LG_STATS_LINES][LG_STATS_LINE];lg_stats_format(&stats,lines);
+             std::string text;for(const auto &l:lines){text+=l;text+='\n';}
+-            if(text!=stats_text_) {
++            if(text!=stats_text_&&time>=toast_until_) {
+                 const char *rows[LG_STATS_LINES];for(int i=0;i<LG_STATS_LINES;++i)rows[i]=lines[i];
+                 xm_paint_lines(label_pixels_.data(),rows,LG_STATS_LINES);label_dirty_=true;stats_text_=std::move(text);
+             }
+@@ -91,9 +120,32 @@ unsigned SettingsPanel::update(LgXrSettings &cfg,StereoScene &scene,ControllerIn
+             lg_stereo_rotate(q.data(),x,label.right);lg_stereo_rotate(q.data(),y,label.up);lg_stereo_rotate(q.data(),z,label.n);lg_stereo_rotate(q.data(),at,offset);
+             for(int i=0;i<3;++i)label.c[i]=head[i]+offset[i];draws_[1].visible=true;xp_matrix(&label,draws_[1].model.data());}
+     }else{stats_since_=stats_frames_=0;}
++    // Messages before the player's eyes: the mod's credit as the game starts,
++    // and on Start (a new game) a flashing reminder of the shootable box.
++    const int start=sample.buttons.stick[0]||sample.buttons.stick[1];
++    if(!toast_shown_once_){toast_shown_once_=true;toast("Modded by RionRage!","",time,6000000000LL,false);}
++    else if(start&&!previous_start_&&!panel_.open&&cfg.show_box&&!warned_)
++        {warned_=true;toast("DON'T SHOOT OUTSIDE","THE SQUARE!",time,5000000000LL,true);}   // once a run: the first game
++    previous_start_=start;
++    if(time<toast_until_) {
++        const bool lit=!toast_flash_||((time-toast_start_)/350000000LL)%2==0;
++        if(lit) {
++            // centred, a little low, 1.2 m out, 0.6 m wide, turned to the face
++            XpPanel label{};label.hw=.3f;label.hh=label.hw*XM_STATS_H/XM_STATS_W;
++            const float x[]={1,0,0},y[]={0,1,0},z[]={0,0,1},at[]={0,-.12f,-1.2f};float offset[3];const auto &q=scene.head_orientation();
++            lg_stereo_rotate(q.data(),x,label.right);lg_stereo_rotate(q.data(),y,label.up);lg_stereo_rotate(q.data(),z,label.n);lg_stereo_rotate(q.data(),at,offset);
++            for(int i=0;i<3;++i)label.c[i]=head[i]+offset[i];draws_[1].visible=true;xp_matrix(&label,draws_[1].model.data());
++        } else draws_[1].visible=false;
++    } else if(toast_until_) {toast_until_=0;stats_text_.clear();draws_[1].visible=false;}   // the stats repaint their picture
+     previous_menu_=sample.menu;for(int h=0;h<2;++h){previous_upper_[h]=sample.buttons.upper[h];previous_trigger_[h]=sample.buttons.trigger[h];}
+     return effects;
+ }
++void SettingsPanel::toast(const char *line1,const char *line2,int64_t time,int64_t duration,bool flash)
++{
++    const char *rows[]={"",line1,line2,""};xm_paint_lines(label_pixels_.data(),rows,4);label_dirty_=true;
++    toast_start_=time;toast_until_=time+duration;toast_flash_=flash;
++    std::fprintf(stderr,"[vulkan-xr] message: %s %s\n",line1,line2);
++}
+ void SettingsPanel::upload(Overlay &overlay,VkCommandBuffer cmd)
+ {
+     if(panel_dirty_){overlay.upload_panel(cmd,0,panel_pixels_.data(),panel_pixels_.size());panel_dirty_=false;}
+diff --git a/src/renderer/vulkan/settings_panel.hpp b/src/renderer/vulkan/settings_panel.hpp
+index 91aff64..d339127 100644
+--- a/src/renderer/vulkan/settings_panel.hpp
++++ b/src/renderer/vulkan/settings_panel.hpp
+@@ -17,6 +17,13 @@ public:
+     bool open() const {return panel_.open;}
+ private:
+     XpPanel panel_{};int width_,height_,previous_menu_=0,previous_upper_[2]{},previous_trigger_[2]{};
++    int previous_thumb_[2]{};       // the thumbstick last pushed up (1), down (-1) or not
++    // a message before the eyes (the label's picture while it shows)
++    void toast(const char *line1,const char *line2,int64_t time,int64_t duration,bool flash);
++    int64_t toast_start_=0,toast_until_=0;bool toast_flash_=false,toast_shown_once_=false,warned_=false;int previous_start_=0;
++public:
++    static float ui_extra(int distance){return distance==1?1.f:distance==2?3.f:0.f;}
++private:
+     // "Show stats": counted here, sampled and repainted every half second
+     int64_t held_=0,stats_since_=0;unsigned stats_frames_=0,stats_samples_=0;bool stats_shown_=false;
+     std::string stats_text_;
+diff --git a/src/renderer/vulkan/stereo_scene.cpp b/src/renderer/vulkan/stereo_scene.cpp
+index 5fdc31b..0bf87dc 100644
+--- a/src/renderer/vulkan/stereo_scene.cpp
++++ b/src/renderer/vulkan/stereo_scene.cpp
+@@ -36,12 +36,19 @@ void StereoScene::publish(const std::array<StereoPose,2> &eyes)
+         projection[8]=(t[1]-t[0])/(t[0]+t[1]);projection[9]=(t[3]-t[2])/(t[2]+t[3]);
+         projection[10]=-(f+n)/(f-n);projection[11]=-1;projection[14]=-2*f*n/(f-n);
+         const auto vp=multiply(projection,overlay_view);std::copy(vp.begin(),vp.end(),overlay_.view_projection[eye]);
+-        lg_stereo_pose_view(eyes[eye].orientation.data(),eyes[eye].position.data(),settings_.scale,view_[eye].data());
++        // the game's world (and a screen standing in it) seen from where the
++        // player would be after stepping settings_.forward metres toward it;
++        // the overlay (guns, panel) stays at the tracked hands and head
++        auto stepped=eyes[eye].position;stepped[2]-=settings_.forward;
+         float offset[3],relative[3];
+         for(unsigned i=0;i<3;++i) offset[i]=eyes[eye].position[i]-.5f*(eyes[0].position[i]+eyes[1].position[i]);
++        // the world's eyes spread apart about the head's centre (the world
++        // then looks smaller); the HUD stays on the real eyes, at its distance
++        auto spread=stepped;for(unsigned i=0;i<3;++i)spread[i]+=offset[i]*(settings_.separation-1);
++        lg_stereo_pose_view(eyes[eye].orientation.data(),spread.data(),settings_.scale,view_[eye].data());
+         lg_stereo_rotate(inverse,offset,relative);
+         lg_stereo_pose_view(unit,relative,settings_.scale,hud_view_[eye].data());
+-        if(!settings_.head_locked) hud_view_[eye]=view_[eye];
++        if(!settings_.head_locked) lg_stereo_pose_view(eyes[eye].orientation.data(),eyes[eye].position.data(),settings_.scale,hud_view_[eye].data());
+         else if(settings_.hud_pitch!=0) {
+             const float a=settings_.hud_pitch*.017453292519943295f;
+             auto tilt=identity();tilt[5]=tilt[10]=std::cos(a);tilt[6]=std::sin(a);tilt[9]=-std::sin(a);
+@@ -54,9 +61,12 @@ bool StereoScene::aim(const StereoPose &controller,int width,int height,bool on_
+ {
+     ray={};if(!valid_)return false;
+     const float forward[]={0,0,-1};lg_stereo_rotate(controller.orientation.data(),forward,ray.direction.data());
+-    for(unsigned i=0;i<3;++i)ray.origin[i]=controller.position[i]*settings_.scale;
++    const bool locked=on_hud && settings_.head_locked;
++    // the 2D's plane is measured from the player (hud_distance); the game's
++    // world, aimed into below, from where the player stood before stepping in
++    for(unsigned i=0;i<3;++i)ray.origin[i]=(controller.position[i]-(i==2&&!on_hud?settings_.forward:0.f))*settings_.scale;
+     auto o=ray.origin,d=ray.direction;
+-    if(on_hud && settings_.head_locked) {
++    if(locked) {
+         const auto &head=eyes_[0].orientation;
+         const float inverse[]={-head[0],-head[1],-head[2],head[3]};
+         for(unsigned i=0;i<3;++i)o[i]-=.5f*(eyes_[0].position[i]+eyes_[1].position[i])*settings_.scale;
+@@ -71,10 +81,32 @@ bool StereoScene::aim(const StereoPose &controller,int width,int height,bool on_
+         for(unsigned i=0;i<3;++i)d[i]=o[i]+t*d[i];o={0,0,0};
+     }
+     float x,y,reach;
+-    if(!lg_stereo_ray_to_plane(o.data(),d.data(),screen_lens().data(),settings_.screen*settings_.scale,width,height,&x,&y,&reach) ||
++    const auto lens=on_hud?hud_lens():screen_lens();const float plane=on_hud?hud_distance():settings_.screen;
++    if(!lg_stereo_ray_to_plane(o.data(),d.data(),lens.data(),plane*settings_.scale,width,height,&x,&y,&reach) ||
+        !std::isfinite(x)||!std::isfinite(y)||x<0||y<0||x>=width||y>=height)return false;
+     ray.x=int(x);ray.y=int(y);ray.reach=on_hud?reach/settings_.scale:world_reach;return true;
+ }
++bool StereoScene::screen_corners(std::array<std::array<float,3>,4> &corners) const
++{
++    if(!valid_||flat_)return false;
++    const auto lens=hud_lens();const float s=hud_distance();
++    if(!(lens[0]>0&&lens[1]>0&&s>0))return false;
++    const float hx=s/lens[0],hy=s/lens[1];
++    const float local[4][2]={{-hx,-hy},{hx,-hy},{hx,hy},{-hx,hy}};
++    for(int k=0;k<4;++k) {
++        if(!settings_.head_locked) {
++            // standing in the world: aim() meets it at z = -screen, the
++            // player's step toward it (forward) bringing it that much nearer
++            corners[k]={local[k][0],local[k][1],-s};continue;
++        }
++        // held before the head, tilted by the HUD's pitch (aim()'s inverse)
++        const float a=settings_.hud_pitch*.017453292519943295f,c=std::cos(a),sn=std::sin(a);
++        const float y=local[k][1],z=-s,h[3]={local[k][0],c*y-sn*z,sn*y+c*z};
++        float w[3];lg_stereo_rotate(eyes_[0].orientation.data(),h,w);
++        for(int i=0;i<3;++i)corners[k][i]=w[i]+.5f*(eyes_[0].position[i]+eyes_[1].position[i]);
++    }
++    return true;
++}
+ bool StereoScene::world_camera(const Matrix &p) const
+ {
+     return lg_stereo_is_perspective(p.data()) && !(settings_.hud_lens>0 && std::fabs(p[0]-settings_.hud_lens)<.002f);
+@@ -92,7 +124,8 @@ const Matrices &StereoScene::transforms(const Matrix &p,int kind)
+     for(unsigned eye=0;eye<2;++eye) {
+         auto &out=e.matrices.view_projection[eye];
+         if(kind==LG_STEREO_FILL) {std::memcpy(out,unit.data(),64);out[10]=0;out[14]=-.999f;continue;}
+-        LgStereoProjection policy{view_[eye].data(),hud_view_[eye].data(),tangents_[eye].data(),screen_lens().data(),settings_.screen*settings_.scale};
++        const auto lens=hud_lens();
++        LgStereoProjection policy{view_[eye].data(),hud_view_[eye].data(),tangents_[eye].data(),lens.data(),hud_distance()*settings_.scale};
+         Matrix effective;
+         // HUD maps guest clip space straight onto its screen plane. It is
+         // independent of the original lens, so needs one transform per frame.
+diff --git a/src/renderer/vulkan/stereo_scene.hpp b/src/renderer/vulkan/stereo_scene.hpp
+index 0617e95..7ef9074 100644
+--- a/src/renderer/vulkan/stereo_scene.hpp
++++ b/src/renderer/vulkan/stereo_scene.hpp
+@@ -12,6 +12,9 @@ struct StereoRay {std::array<float,3> origin{},direction{};int x=-100000,y=-1000
+ struct StereoSettings {
+     float scale=1,screen=3,hud_lens=0,hud_pitch=0,zoom_lens=8;
+     bool head_locked=false;
++    float forward=0;            // metres the player is moved toward the screen (as a step forward)
++    float separation=1;         // the world's eyes this many times further apart than the real ones (the HUD keeps the real ones)
++    float ui_extra=0;           // metres the 2D sits further than the screen, the same size to the eye
+ };
+ // Renderer-thread camera policy. Pose publication invalidates a bounded,
+ // reusable transform cache; identical draws never invert their camera again.
+@@ -50,6 +53,17 @@ public:
+     // A flat frame is the arcade's whole monitor: the screen at the size it
+     // has in play (lens 1.73), whatever lens the scope ramped through.
+     const std::array<float,2> &screen_lens() const { return flat_?arcade_lens_:lens_; }
++    // The game's screen - where a shot can land - as four corners in the
++    // overlay's space (metres, LOCAL), for the wire frame around it.
++    bool screen_corners(std::array<std::array<float,3>,4> &corners) const;
++    // The 2D's plane: its distance from the player (metres) and its lens -
++    // the screen's, or further by ui_extra at the same size to the eye.
++    float hud_distance() const {return (settings_.head_locked?settings_.screen:settings_.screen-settings_.forward)+settings_.ui_extra;}
++    std::array<float,2> hud_lens() const {
++        const float base=settings_.head_locked?settings_.screen:settings_.screen-settings_.forward;
++        // the screen's half-width over its distance from the eye stays put
++        const auto &l=screen_lens();const float k=base>0?base/settings_.screen:1;
++        return {l[0]*k,l[1]*k};}
+ private:
+     StereoSettings settings_;
+     std::array<StereoPose,2> eyes_;
+diff --git a/src/runtime/game_profile.h b/src/runtime/game_profile.h
+index 65f5084..5c0431c 100644
+--- a/src/runtime/game_profile.h
++++ b/src/runtime/game_profile.h
+@@ -63,6 +63,8 @@ typedef struct {
+         int   gun_model;        /* XO_GUN_*: the gun in the player's hand (xr_overlay.h; 0: the SMG) */
+         float hud_lens;         /* the game draws its 2D through a perspective of its own: one with this x scale
+                                  * (projection[0]) is screen content, not world (LINDBERGH_STEREO_2D_LENS) */
++        int   hud_over_world;   /* Vulkan host: the 2D on the screen is drawn over the world, never depth-tested
++                                 * against it (no fighting with the world or itself; movies keep their depth) */
+     } vr;
+ } LgGameProfile;
+ 
+diff --git a/src/runtime/hle_sega.c b/src/runtime/hle_sega.c
+index 5821ca6..a362011 100644
+--- a/src/runtime/hle_sega.c
++++ b/src/runtime/hle_sega.c
+@@ -117,6 +117,7 @@ void jvs_action_switch(unsigned player, unsigned target, unsigned byte, unsigned
+ unsigned char jvs_switch_byte(unsigned buttons, unsigned player, unsigned byte)
+ {
+     if (player >= 2 || byte >= 2) return 0;
++    buttons = (buttons | host_auto_reload_bits()) & ~host_trigger_gap_bits();
+     unsigned g = player ? buttons >> CAB_P2_SHIFT : buttons;
+     unsigned char b = 0;
+     if (!byte) {
+diff --git a/src/runtime/host_sdl.c b/src/runtime/host_sdl.c
+index ebac17f..e1956d3 100644
+--- a/src/runtime/host_sdl.c
++++ b/src/runtime/host_sdl.c
+@@ -505,7 +505,58 @@ void host_cabinet_input(CabinetInput *out)
+  * for a game hook that needs one switch (a gun's reload) between reads. */
+ unsigned host_cabinet_buttons(void)
+ {
+-    return g_auto | (g_scripted ? 0 : g_held | g_cab_latch);
++    return (g_auto | host_auto_reload_bits() | (g_scripted ? 0 : g_held | g_cab_latch)) & ~host_trigger_gap_bits();
++}
++
++/* Automatic reload: a game's host reports each player's magazine (its
++ * ShotProc hook), and an empty one holds that player's reload input for a
++ * few frames - the gun is shaken for them. host_gun_empty() also lets the
++ * controller skip its firing rumble while the gun is dry. */
++static unsigned g_reload_until[2], g_trigger_gap_until[2];
++static volatile int g_gun_dry[2];
++void host_gun_ammo(int player, int empty)
++{
++    extern unsigned g_frame;
++    if (player < 0 || player > 1) return;
++    g_gun_dry[player] = empty;
++    /* The trigger reads released while the gun is dry and a moment after it
++     * is filled: a trigger still held then is a fresh pull, so the game
++     * fires again without the player letting go (and clicks no dry shots). */
++    if (empty) g_reload_until[player] = g_trigger_gap_until[player] = g_frame + 10;
++}
++/* The trigger bits the game must not see now (CAB_P1_TRIGGER / CAB_P2_TRIGGER). */
++unsigned host_trigger_gap_bits(void)
++{
++    extern unsigned g_frame;
++    unsigned b = 0;
++    if ((int)(g_trigger_gap_until[0] - g_frame) > 0) b |= CAB_P1_TRIGGER;
++    if ((int)(g_trigger_gap_until[1] - g_frame) > 0) b |= CAB_P2_TRIGGER;
++    return b;
++}
++int host_gun_empty(int player) { return player >= 0 && player < 2 && g_gun_dry[player]; }
++
++/* A shake of the real gun (the controller's swing turned back, controller_input.cpp):
++ * 80 ms of "shaken" for a game hook that reads an accelerometer (HOTD4's). */
++/* The mod menu's "Shot flashes" (vulkan_guest.cpp sets it; a game hook reads it). */
++static volatile int g_shot_flash;
++/* Whether full-screen fills (fades, flashes) are drawn: a game may gate them. */
++static int (*volatile g_fill_gate)(void);
++void host_set_fill_gate(int (*gate)(void)) { g_fill_gate = gate; }
++int host_fill_shown(void) { int (*gate)(void) = g_fill_gate; return !gate || gate(); }
++void host_set_shot_flash(int on) { g_shot_flash = on; }
++int host_shot_flash(void) { return g_shot_flash; }
++static volatile int64_t g_shake_until[2];
++static int64_t shake_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
++void host_gun_shake(int player) { if (player >= 0 && player < 2) g_shake_until[player] = shake_now() + 80000000; }
++int host_gun_shaking(int player) { return player >= 0 && player < 2 && g_shake_until[player] > shake_now(); }
++unsigned host_auto_reload_bits(void)
++{
++    extern unsigned g_frame;
++    unsigned b = 0;
++    if ((g_frame >> 3) & 1) return 0;   /* pulsed - 8 frames shaken, 8 still - so each is a fresh shake */
++    if ((int)(g_reload_until[0] - g_frame) > 0) b |= CAB_P1_RELOAD;
++    if ((int)(g_reload_until[1] - g_frame) > 0) b |= CAB_P2_RELOAD;
++    return b;
+ }
+ 
+ /* A headset's controllers (host_xr.c): where the gun points, in the game's
+diff --git a/src/runtime/lindbergh_rt.h b/src/runtime/lindbergh_rt.h
+index 099f587..02bd030 100644
+--- a/src/runtime/lindbergh_rt.h
++++ b/src/runtime/lindbergh_rt.h
+@@ -282,6 +282,16 @@ typedef struct {
+ void       guest_install_thread_handlers(void);
+ void       host_cabinet_input(CabinetInput *out);
+ unsigned   host_cabinet_buttons(void);
++void       host_gun_ammo(int player, int empty);   /* host_sdl.c: automatic reload */
++int        host_gun_empty(int player);
++unsigned   host_auto_reload_bits(void);
++unsigned   host_trigger_gap_bits(void);
++void       host_gun_shake(int player);              /* host_sdl.c: the real gun was shaken */
++int        host_gun_shaking(int player);
++void       host_set_shot_flash(int on);             /* host_sdl.c: the mod menu's shot flashes */
++int        host_shot_flash(void);
++void       host_set_fill_gate(int (*gate)(void));   /* host_sdl.c: a game's say over full-screen fills */
++int        host_fill_shown(void);
+ void       host_cabinet_switches_read(void);
+ void       host_audio_toggle_mute(void);
+ int        host_input_pop(HostInput *out);
+diff --git a/src/runtime/vulkan_guest.cpp b/src/runtime/vulkan_guest.cpp
+index 99bb39f..b6e7680 100644
+--- a/src/runtime/vulkan_guest.cpp
++++ b/src/runtime/vulkan_guest.cpp
+@@ -46,6 +46,8 @@ extern "C" {
+ #include <fstream>
+ #include <functional>
+ #include <map>
++#include <tuple>
++#include <string>
+ #include <memory>
+ #include <optional>
+ #include <unordered_map>
+@@ -54,6 +56,9 @@ extern "C" {
+ #include <sstream>
+ #include <set>
+ #include <chrono>
++extern "C" void host_set_shot_flash(int on);
++extern "C" int host_fill_shown(void);   // host_sdl.c: the mod menu's shot flashes
++static float g_anisotropy=0;   // the mod menu's texture filtering (vr.cfg anisotropy), fixed for the run
+ 
+ using namespace lindbergh::vk;
+ extern "C" unsigned char *g_guest_base;
+@@ -673,7 +678,7 @@ struct State {
+             sample.pose[h].position={input.pose[h].position.x,input.pose[h].position.y,input.pose[h].position.z};
+             sample.pose[h].orientation={input.pose[h].orientation.x,input.pose[h].orientation.y,input.pose[h].orientation.z,input.pose[h].orientation.w};
+             sample.buttons.trigger[h]=input.trigger[h]>.55f;sample.buttons.grip[h]=input.grip[h]>.6f;
+-            sample.buttons.lower[h]=input.lower[h];sample.buttons.upper[h]=input.upper[h];sample.buttons.stick[h]=input.stick[h];
++            sample.buttons.lower[h]=input.lower[h];sample.buttons.upper[h]=input.upper[h];sample.buttons.stick[h]=input.stick[h];sample.thumb_y[h]=input.thumb_y[h];
+           }
+           sample.menu=input.menu;
+           panel_input(sample,xr->display_time(),focused);
+@@ -989,7 +994,7 @@ void State::panel_input(ControllerSample sample,int64_t time,bool focused)
+   if(settings.show_stats)readout_time=std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+ #endif
+   const unsigned effects=panel->update(settings,*stereo,*controllers,sample,time,focused,rates,readout_time);
+-  if(effects&XP_SAVE)xr_settings_save(&settings);
++  if(effects&XP_SAVE){xr_settings_save(&settings);host_set_shot_flash(settings.shot_flash);}
+ #ifdef LINDBERGH_VULKAN_XR
+   if(effects&XP_RATE_CHANGED)xr->request_refresh(float(settings.refresh));
+   if(effects&XP_FOVEATION_CHANGED)xr->set_foveation(settings.foveation);
+@@ -1130,11 +1135,13 @@ extern "C" int lvk_host_init(SDL_Window *window, int w, int h) {
+       std::fprintf(stderr,"[vulkan-xr] settings from %s%s (cwd %s): %.2f game units/m, HUD screen %.1f m, hud pitch %d, aim %.0f m, %dx%d @ %d Hz\n",
+         source,std::getenv("LINDBERGH_XR_SET")?" + LINDBERGH_XR_SET":"",std::filesystem::current_path(ignored).string().c_str(),
+         c.scale,c.screen,c.hud_pitch,c.aim,c.width,c.resolution,c.refresh);
++      std::fprintf(stderr,"[vulkan-xr] 3D depth %.2fx (thumbstick up/down), player moved %.2f m toward the screen, eye separation %.2fx (right thumbstick)\n",c.scale,c.forward,c.separation);
+     }
+     const auto *profile=game_profile();
+     bool hud_lock=profile->vr.hud_head_locked;
+     if(const auto *v=std::getenv("LINDBERGH_XR_HUD_LOCK"))hud_lock=*v=='1';
+-    StereoSettings stereo{state.settings.scale,state.settings.screen,profile->vr.hud_lens,float(state.settings.hud_pitch),8,hud_lock};
++    host_set_shot_flash(state.settings.shot_flash);g_anisotropy=float(state.settings.anisotropy);
++    StereoSettings stereo{state.settings.scale,state.settings.screen,profile->vr.hud_lens,float(state.settings.hud_pitch),8,hud_lock,state.settings.forward,state.settings.separation,SettingsPanel::ui_extra(state.settings.ui_distance)};
+     if(const auto *v=std::getenv("LINDBERGH_STEREO_2D_LENS"))stereo.hud_lens=std::atof(v);
+     state.stereo=std::make_unique<StereoScene>(stereo);
+     state.controllers=std::make_unique<ControllerInput>(controller_settings(state.settings,w,h));
+@@ -2068,6 +2075,10 @@ extern "C" void lvk_adopt_buffer_names(uint32_t n, const uint32_t *names) {
+   for (uint32_t i = 0; i < n; ++i)
+     state.buffers.try_emplace(names[i]);
+ }
++// GL ignores (with an error) calls on names it does not know; the game does
++// that around its stage loads. Log once per call site and carry on.
++#define LVK_MISSING(map,id,what,ret) do{if(!(map).count(id)){static int logged_;if(logged_++<4)\
++  std::fprintf(stderr,"[vulkan] %s: no %s %u (ignored, as GL does)\n",__func__,what,unsigned(id));return ret;}}while(0)
+ extern "C" void lvk_glBindBuffer(GLenum target, GLuint name) {
+   state.binding(target) = name;
+   if (target == GL_ARRAY_BUFFER) {
+@@ -2092,6 +2103,7 @@ extern "C" void lvk_glBufferData(GLenum target, GLsizeiptr n,
+ }
+ extern "C" void lvk_glBufferSubData(GLenum target, GLintptr offset,
+                                     GLsizeiptr n, const GLvoid *data) {
++  LVK_MISSING(state.buffers,state.binding(target),"buffer",);
+   auto &b = state.buffers.at(state.binding(target));
+   check_range(b.bytes.size(), offset, n);
+   ++b.revision; b.dynamic=b.dynamic || bool(b.stable.buffer);
+@@ -2100,6 +2112,7 @@ extern "C" void lvk_glBufferSubData(GLenum target, GLintptr offset,
+ }
+ extern "C" void lvk_glGetBufferSubData(GLenum target, GLintptr offset,
+                                        GLsizeiptr n, GLvoid *out) {
++  LVK_MISSING(state.buffers,state.binding(target),"buffer",);
+   auto &b = state.buffers.at(state.binding(target));
+   check_range(b.bytes.size(), offset, n);
+   if (n)
+@@ -2107,6 +2120,8 @@ extern "C" void lvk_glGetBufferSubData(GLenum target, GLintptr offset,
+ }
+ extern "C" void lvk_glGetBufferParameteriv(GLenum target, GLenum p,
+                                            GLint *out) {
++  if(!state.buffers.count(state.binding(target))){*out=0;}
++  LVK_MISSING(state.buffers,state.binding(target),"buffer",);
+   const auto &b = state.buffers.at(state.binding(target));
+   if (p == GL_BUFFER_SIZE)
+     *out = GLint(b.bytes.size());
+@@ -2116,8 +2131,13 @@ extern "C" void lvk_glGetBufferParameteriv(GLenum target, GLenum p,
+     gap("unknown guest buffer query");
+ }
+ extern "C" void lvk_glDeleteBuffers(GLsizei n, const GLuint *ids) {
+-  for (GLsizei i = 0; i < n; ++i)
++  for (GLsizei i = 0; i < n; ++i) {
++    if (!ids[i]) continue;
++    // a deleted buffer that is bound reverts to zero (GL 2.1, 2.9)
++    for (GLenum t : {GLenum(GL_ARRAY_BUFFER), GLenum(GL_ELEMENT_ARRAY_BUFFER), GLenum(GL_PIXEL_UNPACK_BUFFER)})
++      if (state.binding(t) == ids[i]) lvk_glBindBuffer(t, 0);
+     state.buffers.erase(ids[i]);
++  }
+ }
+ extern "C" void lvk_glGenTextures(GLsizei n, GLuint *out) {
+   for (GLsizei i = 0; i < n; ++i)
+@@ -2145,6 +2165,7 @@ extern "C" GLboolean lvk_glIsProgram(GLuint id) {
+ extern "C" void lvk_glShaderSource(GLuint id, GLsizei n,
+                                    const GLchar *const *strings,
+                                    const GLint *lengths) {
++  LVK_MISSING(state.shaders,id,"shader",);
+   auto &s = state.shaders.at(id);
+   s.source.clear();
+   for (GLsizei i = 0; i < n; ++i)
+@@ -2155,9 +2176,11 @@ extern "C" void lvk_glShaderSource(GLuint id, GLsizei n,
+   s.compiled = false;
+ }
+ extern "C" void lvk_glCompileShader(GLuint id) {
++  LVK_MISSING(state.shaders,id,"shader",);
+   state.shaders.at(id).compiled = true;
+ } // lookup is validated at guest link
+ extern "C" void lvk_glAttachShader(GLuint p, GLuint s) {
++  LVK_MISSING(state.programs,p,"program",);LVK_MISSING(state.shaders,s,"shader",);
+   auto &attached = state.programs.at(p).shaders;
+   if (std::find(attached.begin(), attached.end(), s) != attached.end())
+     gap("guest attached a shader twice");
+@@ -2166,15 +2189,18 @@ extern "C" void lvk_glAttachShader(GLuint p, GLuint s) {
+ }
+ namespace {
+ void release_shader(GLuint id) {
++  if(!state.shaders.count(id))return;
+   auto &shader = state.shaders.at(id);
+   if (!--shader.attachments && shader.delete_pending) state.shaders.erase(id);
+ }
+ void release_program(GLuint id) {
++  if(!state.programs.count(id))return;
+   for (auto shader : state.programs.at(id).shaders) release_shader(shader);
+   state.programs.erase(id);
+ }
+ }
+ extern "C" void lvk_glDetachShader(GLuint p, GLuint s) {
++  LVK_MISSING(state.programs,p,"program",);LVK_MISSING(state.shaders,s,"shader",);
+   auto &attached = state.programs.at(p).shaders;
+   const auto it = std::find(attached.begin(), attached.end(), s);
+   if (it == attached.end()) gap("guest detached an unattached shader");
+@@ -2183,6 +2209,7 @@ extern "C" void lvk_glDetachShader(GLuint p, GLuint s) {
+ }
+ extern "C" void lvk_glBindAttribLocation(GLuint p, GLuint index,
+                                          const GLchar *name) {
++  LVK_MISSING(state.programs,p,"program",);
+   auto &a = state.programs.at(p).attributes;
+   for (auto &b : a)
+     if (b.name == name) {
+@@ -2278,6 +2305,7 @@ extern "C" void lvk_glLinkProgram(GLuint id) {
+       gap("set LINDBERGH_VULKAN_SHADERS to the offline .lvsp archive");
+     state.pack = std::make_unique<ShaderPack>(path);
+   }
++  LVK_MISSING(state.programs,id,"program",);
+   auto &p = state.programs.at(id);
+   p.record = nullptr; p.skipped = false;
+   p.native.reset(); // submitted frames retain their previous native program
+@@ -2369,14 +2397,17 @@ extern "C" void lvk_glLinkProgram(GLuint id) {
+   }
+ }
+ extern "C" void lvk_glUseProgram(GLuint id) {
++  if(id)LVK_MISSING(state.programs,id,"program",);
+   if (id && !state.programs.at(id).record && !harvest_directory() && !state.programs.at(id).skipped)
+     gap("guest selected an unlinked Vulkan program");
+   const auto previous = state.program;
+   state.program = id;
+-  if (previous && previous != id && state.programs.at(previous).delete_pending)
++  if (previous && previous != id && state.programs.count(previous) && state.programs.at(previous).delete_pending)
+     release_program(previous);
+ }
+ extern "C" void lvk_glGetShaderiv(GLuint id, GLenum p, GLint *out) {
++  if(!state.shaders.count(id))*out=0;
++  LVK_MISSING(state.shaders,id,"shader",);
+   const auto &s = state.shaders.at(id);
+   if (p == GL_SHADER_TYPE)
+     *out = s.type;
+@@ -2392,6 +2423,8 @@ extern "C" void lvk_glGetShaderiv(GLuint id, GLenum p, GLint *out) {
+     gap("unknown guest shader query");
+ }
+ extern "C" void lvk_glGetProgramiv(GLuint id, GLenum p, GLint *out) {
++  if(!state.programs.count(id))*out=0;
++  LVK_MISSING(state.programs,id,"program",);
+   const auto &v = state.programs.at(id);
+   if (p == GL_LINK_STATUS || p == GL_VALIDATE_STATUS)
+     *out = v.record != nullptr || v.skipped || harvest_directory() != nullptr;
+@@ -2435,6 +2468,7 @@ extern "C" void lvk_glDeleteProgram(GLuint id) {
+   else release_program(id);
+ }
+ extern "C" GLint lvk_glGetAttribLocation(GLuint id, const GLchar *name) {
++  LVK_MISSING(state.programs,id,"program",-1);
+   const auto &p = state.programs.at(id);
+   if (!p.record)
+     return -1;
+@@ -2811,6 +2845,7 @@ extern "C" void lvk_glDisableClientState(GLenum cap) {
+   state.enabled[cap] = false;
+ }
+ extern "C" GLint lvk_glGetUniformLocation(GLuint id, const GLchar *name) {
++  LVK_MISSING(state.programs,id,"program",-1);
+   auto &p = state.programs.at(id);
+   if (!p.record)
+     return -1;
+@@ -3203,6 +3238,8 @@ const std::shared_ptr<Sampler> &native_sampler(TextureObject &o,uint32_t levels,
+   info.min_filter=min==GL_NEAREST||min==GL_NEAREST_MIPMAP_NEAREST||min==GL_NEAREST_MIPMAP_LINEAR?VK_FILTER_NEAREST:VK_FILTER_LINEAR;
+   info.mip_filter=min==GL_NEAREST_MIPMAP_LINEAR||min==GL_LINEAR_MIPMAP_LINEAR?VK_SAMPLER_MIPMAP_MODE_LINEAR:VK_SAMPLER_MIPMAP_MODE_NEAREST;
+   info.max_lod=min==GL_NEAREST||min==GL_LINEAR?0:float(levels-1);
++  // anisotropic filtering where the texture is mipmapped and filtered
++  if(info.max_lod>0&&info.min_filter==VK_FILTER_LINEAR&&!shadow)info.anisotropy=g_anisotropy;
+   const GLint wrap=o.rect?GL_CLAMP_TO_EDGE:GL_REPEAT;
+   info.u=wrap_mode(param(GL_TEXTURE_WRAP_S,wrap));info.v=wrap_mode(param(GL_TEXTURE_WRAP_T,wrap));
+   info.compare=shadow;info.compare_op=VkCompareOp(param(GL_TEXTURE_COMPARE_FUNC,GL_LEQUAL)-GL_NEVER);
+@@ -3655,6 +3692,13 @@ bool stereo_packet(DrawPacket &packet,GLint first,GLsizei count,const std::vecto
+   // windows over its panels): it goes on the HUD's screen with the rest of
+   // the 2D. Over a world it stays a full-eye fill (a fade, a flash).
+   if(kind==LG_STEREO_FILL&&!facts.perspective&&!state.world_draws&&state.bound_framebuffer)kind=LG_STEREO_HUD;
++  // A full-eye fill (a fade to black, a flash) blacks out the whole view in
++  // the headset; a game may keep only some (HOTD4: when hit or grabbed).
++  if(kind==LG_STEREO_FILL&&!host_fill_shown()) {
++    static unsigned dropped,last;++dropped;
++    if(g_frame-last>=300){last=g_frame;std::fprintf(stderr,"[vulkan] full-screen fills dropped: %u\n",dropped);dropped=0;}
++    return true;
++  }
+   const bool raw_perspective=lg_stereo_is_perspective(p.data());
+   const bool movie=texture!=state.texture_objects.end()&&texture->second.movie;
+   // Movie/HUD layers hide their black backing with depth, so they take the
+@@ -3679,10 +3723,21 @@ bool stereo_packet(DrawPacket &packet,GLint first,GLsizei count,const std::vecto
+       if(hide)return true;
+     }
+     if(!raw_perspective || (state.world_draws && !movie))packet.raster.depth_write=false;
++    // HOTD4: its 2D lies on the screen over everything; the world's depth (and
++    // the 2D's own, crushed into the screen's thin slab) only made it flicker.
++    if(profile->vr.hud_over_world && state.world_draws && !movie)packet.raster.depth_compare=VK_COMPARE_OP_ALWAYS;
+     if(!facts.perspective && raw_perspective && (!state.world_draws || movie)) {
+       packet.raster.depth_bias=true;packet.depth_bias_factor=0;packet.depth_bias_units=-4.f*++state.hud_sequence;
+     }
+   }
++  if(static const bool lens_log=std::getenv("LINDBERGH_LENS_LOG")!=nullptr;lens_log&&raw_perspective) {
++    // LINDBERGH_LENS_LOG: which perspective lenses draw, and as what, every 5 s
++    static std::map<std::tuple<int,int,int,int>,unsigned> seen;static unsigned last;
++    ++seen[{int(std::lround(p[0]*1000)),int(std::lround(p[5]*1000)),full_hud?9:kind,int(movie)}];
++    if(g_frame-last>=300){last=g_frame;std::string s;
++      for(const auto &[k,n]:seen){char b[96];std::snprintf(b,sizeof b," %.3f/%.3f k%d m%d x%u;",std::get<0>(k)/1000.,std::get<1>(k)/1000.,std::get<2>(k),std::get<3>(k),n);s+=b;}
++      std::fprintf(stderr,"[lens] frame %u:%s\n",g_frame,s.c_str());seen.clear();}
++  }
+   static const auto log_range=[] {std::array<unsigned,2> r{};if(const auto *v=std::getenv("LINDBERGH_VULKAN_CLASSIFY")){r[0]=r[1]=unsigned(std::strtoul(v,nullptr,10));if(const auto *end=std::strchr(v,'-'))r[1]=unsigned(std::strtoul(end+1,nullptr,10));}return r;}();
+   if(log_range[1] && g_frame>=log_range[0] && g_frame<=log_range[1] && (state.world_draws==1 || facts.texture_view || kind==LG_STEREO_FILL)) {
+     std::fprintf(stderr,"[vulkan-camera] P");for(float v:p)std::fprintf(stderr," %.6g",v);
+diff --git a/src/runtime/xr_actions.c b/src/runtime/xr_actions.c
+index 304c5ec..bcf4ca7 100644
+--- a/src/runtime/xr_actions.c
++++ b/src/runtime/xr_actions.c
+@@ -12,7 +12,8 @@ XrResult lg_xr_actions_create(LgXrActions *a,XrInstance instance,XrSession sessi
+         {"aim","Aim",XR_ACTION_TYPE_POSE_INPUT},{"trigger","Trigger",XR_ACTION_TYPE_FLOAT_INPUT},
+         {"grip","Grip",XR_ACTION_TYPE_FLOAT_INPUT},{"lower","A / X",XR_ACTION_TYPE_BOOLEAN_INPUT},
+         {"upper","B / Y",XR_ACTION_TYPE_BOOLEAN_INPUT},{"stick","Thumbstick click",XR_ACTION_TYPE_BOOLEAN_INPUT},
+-        {"menu","Menu",XR_ACTION_TYPE_BOOLEAN_INPUT},{"recoil","Recoil",XR_ACTION_TYPE_VIBRATION_OUTPUT}};
++        {"menu","Menu",XR_ACTION_TYPE_BOOLEAN_INPUT},{"recoil","Recoil",XR_ACTION_TYPE_VIBRATION_OUTPUT},
++        {"thumb_y","Thumbstick up/down",XR_ACTION_TYPE_FLOAT_INPUT}};
+     for(unsigned i=0;i<LG_XR_ACTION_COUNT;++i) {
+         XrActionCreateInfo create={XR_TYPE_ACTION_CREATE_INFO};create.actionType=spec[i].type;
+         strcpy(create.actionName,spec[i].name);strcpy(create.localizedActionName,spec[i].label);
+@@ -27,7 +28,8 @@ XrResult lg_xr_actions_create(LgXrActions *a,XrInstance instance,XrSession sessi
+         {LG_XR_UPPER,"/user/hand/left/input/y/click"},{LG_XR_UPPER,"/user/hand/right/input/b/click"},
+         {LG_XR_STICK,"/user/hand/left/input/thumbstick/click"},{LG_XR_STICK,"/user/hand/right/input/thumbstick/click"},
+         {LG_XR_MENU,"/user/hand/left/input/menu/click"},
+-        {LG_XR_HAPTIC,"/user/hand/left/output/haptic"},{LG_XR_HAPTIC,"/user/hand/right/output/haptic"}};
++        {LG_XR_HAPTIC,"/user/hand/left/output/haptic"},{LG_XR_HAPTIC,"/user/hand/right/output/haptic"},
++        {LG_XR_THUMB_Y,"/user/hand/left/input/thumbstick/y"},{LG_XR_THUMB_Y,"/user/hand/right/input/thumbstick/y"}};
+     XrActionSuggestedBinding suggested[sizeof bindings/sizeof bindings[0]];
+     for(unsigned i=0;i<sizeof bindings/sizeof bindings[0];++i) {
+         suggested[i].action=a->action[bindings[i].action];CHECK(xrStringToPath(instance,bindings[i].path,&suggested[i].binding));
+@@ -78,6 +80,7 @@ XrResult lg_xr_actions_sample(const LgXrActions *a,XrSpace space,XrTime time,LgX
+         sample->lower[h]=lg_xr_action_bool(a,a->action[LG_XR_LOWER],h);
+         sample->upper[h]=lg_xr_action_bool(a,a->action[LG_XR_UPPER],h);
+         sample->stick[h]=lg_xr_action_bool(a,a->action[LG_XR_STICK],h);
++        sample->thumb_y[h]=lg_xr_action_float(a,a->action[LG_XR_THUMB_Y],h);
+         XrActionStateGetInfo get={XR_TYPE_ACTION_STATE_GET_INFO};get.action=a->action[LG_XR_AIM];get.subactionPath=a->hand_path[h];
+         XrActionStatePose pose={XR_TYPE_ACTION_STATE_POSE};XrSpaceLocation located={XR_TYPE_SPACE_LOCATION};
+         const XrSpaceLocationFlags valid=XR_SPACE_LOCATION_ORIENTATION_VALID_BIT|XR_SPACE_LOCATION_POSITION_VALID_BIT;
+diff --git a/src/runtime/xr_actions.h b/src/runtime/xr_actions.h
+index 2205bd3..75704e9 100644
+--- a/src/runtime/xr_actions.h
++++ b/src/runtime/xr_actions.h
+@@ -3,7 +3,7 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+-enum { LG_XR_AIM,LG_XR_TRIGGER,LG_XR_GRIP,LG_XR_LOWER,LG_XR_UPPER,LG_XR_STICK,LG_XR_MENU,LG_XR_HAPTIC,LG_XR_ACTION_COUNT };
++enum { LG_XR_AIM,LG_XR_TRIGGER,LG_XR_GRIP,LG_XR_LOWER,LG_XR_UPPER,LG_XR_STICK,LG_XR_MENU,LG_XR_HAPTIC,LG_XR_THUMB_Y,LG_XR_ACTION_COUNT };
+ typedef struct {
+     XrInstance instance;XrSession session;XrActionSet set;
+     XrAction action[LG_XR_ACTION_COUNT];XrSpace aim_space[2];XrPath hand_path[2];
+@@ -11,6 +11,7 @@ typedef struct {
+ typedef struct {
+     XrPosef pose[2];int valid[2];float trigger[2],grip[2];
+     int lower[2],upper[2],stick[2],menu;
++    float thumb_y[2];           /* thumbstick up (+1) / down (-1) */
+ } LgXrActionSample;
+ XrResult lg_xr_actions_create(LgXrActions *actions,XrInstance instance,XrSession session);
+ void lg_xr_actions_destroy(LgXrActions *actions);
+diff --git a/src/runtime/xr_menu.h b/src/runtime/xr_menu.h
+index 441744d..633bda4 100644
+--- a/src/runtime/xr_menu.h
++++ b/src/runtime/xr_menu.h
+@@ -10,8 +10,8 @@ extern "C" {
+ #endif
+ 
+ #define XM_W 768                /* the panel's picture, in pixels */
+-#define XM_H 788
+-#define XM_ROWS 19
++#define XM_H 1076
++#define XM_ROWS 27
+ 
+ typedef struct {
+     const char *label;
+diff --git a/src/runtime/xr_overlay.h b/src/runtime/xr_overlay.h
+index be8cf7e..615f4ef 100644
+--- a/src/runtime/xr_overlay.h
++++ b/src/runtime/xr_overlay.h
+@@ -19,6 +19,8 @@ typedef struct {
+     int   show_gun;             /* 0: the controller shows only the laser */
+     int   gun_model;            /* XO_GUN_* */
+     int   p2;                   /* the second player's gun: its laser and dots blue */
++    int   box;                  /* Vulkan host: a wire frame around the shootable screen (corners below) */
++    float box_corners[4][3];
+ } XoFrame;
+ 
+ int  xo_init(void);
+diff --git a/src/runtime/xr_panel.c b/src/runtime/xr_panel.c
+index cc5a70f..83603b5 100644
+--- a/src/runtime/xr_panel.c
++++ b/src/runtime/xr_panel.c
+@@ -9,7 +9,8 @@ void xp_items(const XpPanel *menu,const LgXrSettings *cfg,int hand,int hud_locke
+     static const char *const sight[] = { "Point shooting", "Red dot", "Holographic" };
+     static const char *const laser[] = { "Laser and dot", "Dot only", "Off" };
+     static const char *const labels[XP_COUNT] = {
+-        "Sight", "Laser", "Game crosshair", "Gun model", "Gun hand", "Dual wield", "Show stats", "Screen distance", "HUD position", "Display rate", "Resolution per eye",
++        "Sight", "Laser", "Game crosshair", "Gun model", "Gun hand", "Dual wield", "Show stats", "Screen distance", "Move closer to screen", "3D depth (left stick)", "Eye separation (right stick)", "3D thumbstick controls", "UI distance", "Shootable area box", "Shot flashes", "HUD position", "Display rate", "Resolution per eye",
++        "Texture filtering",
+         "Foveation", "Coins", "Insert a coin", "Recentre view", "Arcade Test button (select)",
+         "Arcade Service button (next)", "Reset game", "Close" };
+     for (int i = 0; i < XP_COUNT; i++) { it[i].label = labels[i]; it[i].value[0] = 0; }
+@@ -22,6 +23,17 @@ void xp_items(const XpPanel *menu,const LgXrSettings *cfg,int hand,int hud_locke
+     snprintf(it[XP_DUAL].value, 40, "%s", !cfg->dual ? "Off" : hand == 0 ? "On (right hand P2)" : "On (left hand P2)");
+     snprintf(it[XP_STATS].value, 40, "%s", cfg->show_stats ? "On" : "Off");
+     snprintf(it[XP_SCREEN].value, 40, "%.1f m", cfg->screen);
++    if (cfg->forward > 0) snprintf(it[XP_FORWARD].value, 40, "%.2f m", cfg->forward);
++    else snprintf(it[XP_FORWARD].value, 40, "Off");
++    snprintf(it[XP_DEPTH].value, 40, "%.1fx", cfg->scale);
++    snprintf(it[XP_SEPARATION].value, 40, "%.2fx", cfg->separation);
++    snprintf(it[XP_BOX].value, 40, "%s", cfg->show_box ? "Shown" : "Hidden");
++    snprintf(it[XP_STICK3D].value, 40, "%s", cfg->stick3d ? "On" : "Off");
++    static const char *const uidist[] = { "Close", "Far", "Farther" };
++    snprintf(it[XP_UIDIST].value, 40, "%s", uidist[cfg->ui_distance < 0 || cfg->ui_distance > 2 ? 0 : cfg->ui_distance]);
++    snprintf(it[XP_FLASH].value, 40, "%s", cfg->shot_flash ? "Shown" : "Hidden");
++    if (cfg->anisotropy) snprintf(it[XP_ANISO].value, 40, "%dx anisotropic (on restart)", cfg->anisotropy);
++    else snprintf(it[XP_ANISO].value, 40, "Off (on restart)");
+     if (!hud_locked) snprintf(it[XP_HUD].value, 40, "With the screen");
+     else if (cfg->hud_pitch == 0) snprintf(it[XP_HUD].value, 40, "Centre");
+     else snprintf(it[XP_HUD].value, 40, "%s %d deg", cfg->hud_pitch < 0 ? "Down" : "Up", abs(cfg->hud_pitch));
+@@ -51,7 +63,20 @@ unsigned xp_choose(XpPanel *p,LgXrSettings *cfg,int *hand,int item,const float *
+     case XP_HAND:*hand=1-*hand;cfg->left_handed=*hand==0;effects|=XP_HAND_CHANGED;break;
+     case XP_DUAL:cfg->dual=!cfg->dual;break;
+     case XP_STATS:cfg->show_stats=!cfg->show_stats;break;
+-    case XP_SCREEN:{int k=0;while(k<5&&screens[k]<=cfg->screen+.01f)++k;cfg->screen=screens[k%5];effects|=XP_SCREEN_CHANGED;break;}
++    case XP_SCREEN:{int k=0;while(k<5&&screens[k]<=cfg->screen+.01f)++k;cfg->screen=screens[k%5];
++        if(cfg->forward>cfg->screen-.5f)cfg->forward=cfg->screen-.5f;if(cfg->forward<0)cfg->forward=0;effects|=XP_SCREEN_CHANGED;break;}
++    case XP_FORWARD:{/* as if the player stepped toward the screen: more of the view is the screen */
++        static const float steps[]={0,.25f,.5f,.75f,1,1.25f,1.5f};int k=0;while(k<7&&steps[k]<=cfg->forward+.01f)++k;
++        float f=k<7?steps[k]:0;if(f>cfg->screen-.5f)f=0;cfg->forward=f;effects|=XP_SCREEN_CHANGED;break;}
++    case XP_DEPTH:{static const float depths[]={.8f,1,1.2f,1.4f,1.6f,1.8f,2,2.5f,3};int k=0;while(k<9&&depths[k]<=cfg->scale+.01f)++k;
++        cfg->scale=depths[k%9];effects|=XP_DEPTH_CHANGED;break;}
++    case XP_SEPARATION:{static const float seps[]={.5f,1,1.5f,2,3,4,6,8};int k=0;while(k<8&&seps[k]<=cfg->separation+.01f)++k;
++        cfg->separation=seps[k%8];effects|=XP_DEPTH_CHANGED;break;}
++    case XP_BOX:cfg->show_box=!cfg->show_box;break;
++    case XP_STICK3D:cfg->stick3d=!cfg->stick3d;break;
++    case XP_UIDIST:cfg->ui_distance=(cfg->ui_distance+1)%3;effects|=XP_SCREEN_CHANGED;break;
++    case XP_FLASH:cfg->shot_flash=!cfg->shot_flash;break;
++    case XP_ANISO:{static const int a[]={0,2,4,8,16};int k=0;while(k<5&&a[k]!=cfg->anisotropy)++k;cfg->anisotropy=a[(k+1)%5];break;}
+     case XP_HUD:{static const int pitches[]={0,-10,-20,-30,10};int k=0;while(k<5&&pitches[k]!=cfg->hud_pitch)++k;cfg->hud_pitch=pitches[(k+1)%5];effects|=XP_HUD_CHANGED;break;}
+     case XP_RATE:if(nrates){int k=0;while(k<nrates&&rates[k]<=cfg->refresh+.5f)++k;cfg->refresh=(int)(rates[k%nrates]+.5f);effects|=XP_RATE_CHANGED;}break;
+     case XP_RES:{/* smaller sizes at the headset's proportions, then its panel */
+diff --git a/src/runtime/xr_panel.h b/src/runtime/xr_panel.h
+index 976faf7..401b47c 100644
+--- a/src/runtime/xr_panel.h
++++ b/src/runtime/xr_panel.h
+@@ -5,8 +5,8 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+-enum { XP_SIGHT,XP_LASER,XP_CROSSHAIR,XP_GUN,XP_HAND,XP_DUAL,XP_STATS,XP_SCREEN,XP_HUD,XP_RATE,XP_RES,XP_FOVEATION,XP_COINS,XP_COIN,XP_RECENTRE,XP_TEST,XP_SERVICE,XP_RESET,XP_CLOSE,XP_COUNT };
+-enum { XP_SAVE=1,XP_CROSSHAIR_CHANGED=2,XP_SCREEN_CHANGED=4,XP_HUD_CHANGED=8,XP_RATE_CHANGED=16,XP_RECENTER=32,XP_RESTART=64,XP_HAND_CHANGED=128,XP_FOVEATION_CHANGED=256 };
++enum { XP_SIGHT,XP_LASER,XP_CROSSHAIR,XP_GUN,XP_HAND,XP_DUAL,XP_STATS,XP_SCREEN,XP_FORWARD,XP_DEPTH,XP_SEPARATION,XP_STICK3D,XP_UIDIST,XP_BOX,XP_FLASH,XP_HUD,XP_RATE,XP_RES,XP_ANISO,XP_FOVEATION,XP_COINS,XP_COIN,XP_RECENTRE,XP_TEST,XP_SERVICE,XP_RESET,XP_CLOSE,XP_COUNT };
++enum { XP_SAVE=1,XP_CROSSHAIR_CHANGED=2,XP_SCREEN_CHANGED=4,XP_HUD_CHANGED=8,XP_RATE_CHANGED=16,XP_RECENTER=32,XP_RESTART=64,XP_HAND_CHANGED=128,XP_FOVEATION_CHANGED=256,XP_DEPTH_CHANGED=512 };
+ typedef struct {
+     int open,hover,dirty;float c[3],right[3],up[3],n[3],hw,hh;
+     int test_frames,service_frames,coin,reset_armed;
+diff --git a/src/runtime/xr_settings.c b/src/runtime/xr_settings.c
+index fd035ae..4e639ff 100644
+--- a/src/runtime/xr_settings.c
++++ b/src/runtime/xr_settings.c
+@@ -11,11 +11,12 @@ void xr_settings_save(const LgXrSettings *c)
+     FILE *f = fopen("vr.cfg", "w");
+     if (!f) return;
+     fprintf(f, "scale %g\nscreen %g\naim %g\nresolution %d\nwidth %d\nrefresh %d\nhand %s\nlaser %s\ncoins %s\n"
+-               "sight %s\ncrosshair %s\ngun %s\nhud_pitch %d\ndual %s\nstats %s\nfoveation %s\n",
++               "sight %s\ncrosshair %s\ngun %s\nhud_pitch %d\ndual %s\nstats %s\nfoveation %s\nforward %g\nseparation %g\nbox %s\nsticks3d %s\nui_distance %d\nshot_flash %s\nanisotropy %d\n",
+             c->scale, c->screen, c->aim, c->resolution, c->width, c->refresh, c->left_handed ? "left" : "right",
+             LASER_NAME[c->laser], c->auto_coins ? "auto" : "manual",
+             SIGHT_NAME[c->sight], c->crosshair ? "on" : "off", c->show_gun ? "on" : "off", c->hud_pitch, c->dual ? "on" : "off", c->show_stats ? "on" : "off",
+-            FOVEATION_NAME[c->foveation < 0 || c->foveation > 3 ? 3 : c->foveation]);
++            FOVEATION_NAME[c->foveation < 0 || c->foveation > 3 ? 3 : c->foveation], c->forward, c->separation, c->show_box ? "on" : "off",
++            c->stick3d ? "on" : "off", c->ui_distance, c->shot_flash ? "on" : "off", c->anisotropy);
+     fclose(f);
+ }
+ 
+@@ -38,6 +39,11 @@ void xr_settings_load(LgXrSettings *c)
+     }
+     if (c->scale <= 0) c->scale = 1;
+     if (c->screen <= 0.2f) c->screen = 3;
++    if (!(c->scale >= 0.3f && c->scale <= 5.0f)) c->scale = 1;
++    if (!(c->forward >= 0 && c->forward < c->screen - 0.3f)) c->forward = 0;   /* never through the screen */
++    if (!(c->separation >= 0.25f && c->separation <= 12.0f)) c->separation = 1;
++    if (c->ui_distance < 0 || c->ui_distance > 2) c->ui_distance = 0;
++    if (c->anisotropy != 0 && c->anisotropy != 2 && c->anisotropy != 4 && c->anisotropy != 8 && c->anisotropy != 16) c->anisotropy = 8;
+     if (c->aim < 1.0f || c->aim > 200.0f) c->aim = 15.0f;
+     if (c->resolution < 512 || c->resolution > 4096 || c->width < 0 || c->width > 4096) {
+         c->resolution = LG_XR_NATIVE_HEIGHT; c->width = LG_XR_NATIVE_WIDTH;
+@@ -54,6 +60,13 @@ void xr_settings_set(LgXrSettings *c,const char *key,const char *val)
+     {
+         if (!strcmp(key, "scale")) c->scale = (float)atof(val);
+         else if (!strcmp(key, "screen")) c->screen = (float)atof(val);
++        else if (!strcmp(key, "forward")) c->forward = (float)atof(val);
++        else if (!strcmp(key, "separation")) c->separation = (float)atof(val);
++        else if (!strcmp(key, "box")) c->show_box = strcmp(val, "off") != 0;
++        else if (!strcmp(key, "sticks3d")) c->stick3d = !strcmp(val, "on");
++        else if (!strcmp(key, "ui_distance")) c->ui_distance = atoi(val);
++        else if (!strcmp(key, "shot_flash")) c->shot_flash = !strcmp(val, "on");
++        else if (!strcmp(key, "anisotropy")) c->anisotropy = atoi(val);
+         else if (!strcmp(key, "hud_pitch")) c->hud_pitch = atoi(val);
+         else if (!strcmp(key, "aim")) c->aim = (float)atof(val);
+         else if (!strcmp(key, "resolution")) c->resolution = atoi(val);
+diff --git a/src/runtime/xr_settings.h b/src/runtime/xr_settings.h
+index 5e1b7a5..1db4d8d 100644
+--- a/src/runtime/xr_settings.h
++++ b/src/runtime/xr_settings.h
+@@ -8,6 +8,13 @@ typedef struct {
+     int resolution,width,refresh,left_handed,laser,auto_coins;
+     int sight,crosshair,show_gun,hud_pitch,dual,show_stats;
+     int foveation;              /* 0 off, 1 low, 2 medium, 3 high (Vulkan host) */
++    float forward;              /* metres the player stands nearer the screen than the tracked head (Vulkan host) */
++    float separation;           /* the eyes' distance apart in the game's world, times the real one (Vulkan host) */
++    int show_box;               /* a wire frame around the shootable screen */
++    int stick3d;                /* the thumbsticks change depth (left) and eye separation (right) */
++    int ui_distance;            /* the 2D's distance: 0 the screen's, 1 a metre further, 2 three metres further */
++    int shot_flash;             /* the game's red/blue flashes where a shot lands */
++    int anisotropy;             /* texture filtering: 0 (off), 2, 4, 8, 16 (on restart) */
+ } LgXrSettings;
+ /* Each eye's image by default: the headset's own panel, pixel for pixel.
+  * OpenXR reports only a runtime-scaled recommendation, so the panel is the
+@@ -24,7 +31,7 @@ typedef struct {
+ #define LG_XR_NATIVE_HEIGHT 2280
+ #endif
+ /* ... dual off, stats panel on (vr.cfg "stats off" hides it), medium foveation */
+-#define LG_XR_SETTINGS_DEFAULT {1.0f,3.0f,15.0f,LG_XR_NATIVE_HEIGHT,LG_XR_NATIVE_WIDTH,120,0,LASER_ON,1,0,1,1,0,0,1,3}
++#define LG_XR_SETTINGS_DEFAULT {1.0f,3.0f,15.0f,LG_XR_NATIVE_HEIGHT,LG_XR_NATIVE_WIDTH,120,0,LASER_ON,1,0,1,1,0,0,1,3,0.0f,1.0f,1,0,0,0,8}
+ void xr_settings_load(LgXrSettings *settings);
+ void xr_settings_set(LgXrSettings *settings,const char *key,const char *value);
+ void xr_settings_save(const LgXrSettings *settings);

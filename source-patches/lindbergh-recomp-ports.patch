@@ -1,0 +1,234 @@
+diff --git a/games/hotd4/src/host.c b/games/hotd4/src/host.c
+index e2aaba9..ec2a5c0 100644
+--- a/games/hotd4/src/host.c
++++ b/games/hotd4/src/host.c
+@@ -63,13 +63,103 @@ static void h_gun_accel(CPU *c)
+     int pl = g_gun_adjust[1] && adj == g_gun_adjust[1] + 12;
+     static unsigned left[2];
+     if (host_cabinet_buttons() & (pl ? CAB_P2_RELOAD : CAB_P1_RELOAD)) left[pl] = 15;
+-    float v = left[pl] ? 1.0f : 0.0f;
++    /* the real gun shaken (each swing a pulse, so a grab counts every one) */
++    float v = left[pl] || host_gun_shaking(pl) ? 1.0f : 0.0f;
+     if (left[pl]) left[pl]--;
+     uint32_t bits; memcpy(&bits, &v, 4);
+     wr32(c->eax, bits);
+     wr32(c->edx, bits);
+ }
+ 
++/* Automatic reload. CPlayer::ShotProc (this in eax) runs each frame for each
++ * player; the magazine is the int at +0x274, the player's number the byte at
++ * +0x34, and weapon mode 5 (+0x38) never runs dry. After it, an empty
++ * magazine is reported so the runtime shakes that player's gun. */
++static void (*g_shot_proc)(CPU *);
++static void h_shot_proc(CPU *c)
++{
++    uint32_t self = c->eax;
++    push32(c, 0xDEADBEEFu);             /* the return slot its ret pops */
++    g_shot_proc(c);
++    if (!self) return;
++    int pl = rd8(self + 0x34);
++    host_gun_ammo(pl, rd32(self + 0x38) != 5 && (int32_t)rd32(self + 0x274) <= 0);
++}
++
++/* Post effects in the headset. Glare, blur, depth of field, sepia and the
++ * like are pictures of the whole frame laid over it: flat, and at the wrong
++ * depth in each eye. They are kept only just after the player is hit (and
++ * while grabbed), where they read as the hit; otherwise their draws are
++ * skipped - the scene under them is already whole. LINDBERGH_POST_EFFECTS=1
++ * keeps them all. */
++#define POST_EFFECT_HIT_FRAMES 150      /* 2.5 s at 60 fps */
++static unsigned g_hit_frame = ~0u;
++static int g_grabbed;
++static void (*g_damage_player)(CPU *), (*g_catch_player)(CPU *), (*g_release_player)(CPU *);
++static void (*g_peffect_draw)(CPU *), (*g_glare_draw)(CPU *), (*g_blur_draw)(CPU *);
++static int post_effects_shown(void)
++{
++    extern unsigned g_frame;
++    return g_grabbed || (g_hit_frame != ~0u && g_frame - g_hit_frame < POST_EFFECT_HIT_FRAMES);
++}
++/* Cutscenes go through the effect managers (CPEffectMgr's depth of field and
++ * blur put the frame together), so skipping them there left black between
++ * camera cuts. They stay on while an event runs (EvtMgr_GetEventMode: the
++ * manager at 0x0a71173c, its mode at [[+0x34]]) and for CPEffectMgr's depth
++ * of field and blur (mode [this+0xa8c] 5 and 4). Changes are logged. */
++static int scene_needs_effects(CPU *c, const char *who)
++{
++    static uint32_t last_event = ~0u;
++    uint32_t mgr = rd32(0x0a71173cu), event = 0;
++    if (mgr) { uint32_t p = rd32(mgr + 0x34); if (p) event = rd32(p); }
++    if (event != last_event) { fprintf(stderr, "[hotd4] event mode %u\n", event); last_event = event; }
++    if (event) return 1;
++    if (who[2] == 'p') {               /* h_peffect_draw: CPEffectMgr, this on the stack */
++        uint32_t self = rd32(c->esp);
++        if (self) {
++            static int32_t last_mode = -99;
++            int32_t mode = (int32_t)rd32(self + 0xa8c);
++            if (mode != last_mode) { fprintf(stderr, "[hotd4] effect mode %d\n", mode); last_mode = mode; }
++            if (mode == 4 || mode == 5) return 1;
++        }
++    }
++    return 0;
++}
++#define PASS_THROUGH(name, orig, before) \
++    static void name(CPU *c) { before; push32(c, 0xDEADBEEFu); orig(c); }
++PASS_THROUGH(h_damage_player, g_damage_player, { extern unsigned g_frame; g_hit_frame = g_frame; })
++PASS_THROUGH(h_catch_player, g_catch_player, g_grabbed = 1)
++PASS_THROUGH(h_release_player, g_release_player, g_grabbed = 0)
++#define POST_EFFECT_DRAW(name, orig) \
++    static void name(CPU *c) { if (!post_effects_shown() && !scene_needs_effects(c, #name)) { RET(0); return; } push32(c, 0xDEADBEEFu); orig(c); }
++POST_EFFECT_DRAW(h_peffect_draw, g_peffect_draw)
++POST_EFFECT_DRAW(h_glare_draw, g_glare_draw)
++POST_EFFECT_DRAW(h_blur_draw, g_blur_draw)
++/* The red (P1) and blue (P2) flash where a shot lands: CPlayer::Shot asks
++ * PlMgr_GetDiamantePtr for the effect system and, if its slot +0x10 is empty,
++ * skips the flash altogether (allocation, start and placement). With the mod
++ * menu's "Shot flashes" off, that one call gets a blank stand-in. (Skipping
++ * only AckTrunk::Start left an unstarted effect that the next shot's delete
++ * crashed on.) */
++#define SHOT_FLASH_RETURN 0x08162af9u
++static void (*g_diamante)(CPU *);
++static void h_diamante(CPU *c)
++{
++    static void *blank;
++    if (rd32(c->esp - 4) == SHOT_FLASH_RETURN && !host_shot_flash()) {
++        if (!blank) blank = guest_alloc(0x40, 16);
++        if (blank) { memset(blank, 0, 0x40); RET(blank); return; }
++    }
++    push32(c, 0xDEADBEEFu);
++    g_diamante(c);
++}
++static int hook(const char *sym, void (**orig)(CPU *), HleHandler fn)
++{
++    extern void (*dispatch_lifted(uint32_t va))(CPU *);
++    uint32_t va = guest_symbol(sym);
++    return va && (*orig = dispatch_lifted(va)) && guest_override(sym, fn);
++}
++
+ /* GetSpriteResolution(&w, &h) -> screen ratio. The game lays its 2D out for
+  * two monitors only: the cabinet's 1280x768 (ratio 2) and 640x480 (every
+  * other shape, positions in 640x480 pixels). It then converts those with the
+@@ -118,6 +208,12 @@ static const LgGameProfile k_profile = {
+         /* GL on its own thread: in play the game thread is the limit (85-100%
+          * of a core, the GPU 40-60% busy), a third of it the GL calls */
+         .gl_thread = 1,
++        /* Its 2D that is not flat - prompts, hit marks, movies, the route
++         * choice - is quads before a 45-degree, 4:3 camera of its own (as in
++         * the Special): screen content, on the screen with the HUD rather
++         * than hung in the world before the player's face. */
++        .hud_lens = 1.8107f,
++        .hud_over_world = 1,
+     },
+ };
+ 
+@@ -161,6 +257,29 @@ int main(int argc, char **argv)
+         fprintf(stderr, "[hotd4] aim: the gun is where the pointer is\n");
+     if (guest_override("_Z16GetAdjstGunAccelPfS_ttP23GunAccelAdjustValueType", h_gun_accel))
+         fprintf(stderr, "[hotd4] reload: the reload input shakes the gun\n");
++    {
++        extern void (*dispatch_lifted(uint32_t va))(CPU *);
++        uint32_t va = guest_symbol("_ZN7CPlayer8ShotProcEv");
++        if (va && (g_shot_proc = dispatch_lifted(va)) && guest_override("_ZN7CPlayer8ShotProcEv", h_shot_proc))
++            fprintf(stderr, "[hotd4] automatic reload: an empty gun is shaken\n");
++    }
++    {
++        const char *v = getenv("LINDBERGH_POST_EFFECTS");
++        if (!(v && *v == '1')) {
++            int ok = hook("_ZN7CPlayer12DamagePlayerEij", &g_damage_player, h_damage_player)
++                   & hook("_ZN10CPlayerMgr11CatchPlayerEiiiffiiif", &g_catch_player, h_catch_player)
++                   & hook("_ZN10CPlayerMgr13ReleasePlayerEj", &g_release_player, h_release_player)
++                   & hook("_ZN11CPEffectMgr4DrawEv", &g_peffect_draw, h_peffect_draw)
++                   & hook("_ZN9CGlareMgr4DrawEv", &g_glare_draw, h_glare_draw)
++                   & hook("_ZN8CBlurMgr4DrawEv", &g_blur_draw, h_blur_draw);
++            fprintf(stderr, "[hotd4] post effects only when hit or grabbed%s\n", ok ? "" : " (some hooks missing)");
++        }
++    }
++    /* the game's full-screen fades and flashes black out the whole headset
++     * view (scene changes, loads): only the hit/grab ones are kept */
++    if (!getenv("LINDBERGH_POST_EFFECTS")) host_set_fill_gate(post_effects_shown);
++    if (hook("_Z20PlMgr_GetDiamantePtrv", &g_diamante, h_diamante))
++        fprintf(stderr, "[hotd4] shot flashes follow the mod menu\n");
+     nn_culling_install("nnSetClipPlane",guest_symbol("nnSetClipPlane"),0x0a767c80u,0x0a767c94u,nn_culling_default_widen());
+ 
+     CPU cpu;
+diff --git a/quest/build_vulkan.py b/quest/build_vulkan.py
+index 6581aa1..18dd54e 100644
+--- a/quest/build_vulkan.py
++++ b/quest/build_vulkan.py
+@@ -40,6 +40,8 @@ def main():
+     parser.add_argument('--release',metavar='VERSION',help="a release (a tag like v0.4.0): the app's own package ID, release-signed "
+                         "(<KEY>_KEYSTORE, as quest/build.sh), versioned; it installs over the OpenGL app")
+     parser.add_argument('--output',type=Path,help='where the APK goes (default: in the build directory)')
++    parser.add_argument('--with-game',type=Path,metavar='FOLDER',help="put your game folder inside the APK (as quest/build.sh --with-game): "
++                        "it unpacks on the first start. That APK holds the game's files: keep it to yourself")
+     parser.add_argument('--gradle-online',action='store_true',help="let Gradle download what it lacks (CI); default offline")
+     args = parser.parse_args()
+     if args.jobs < 1: parser.error('--jobs must be positive')
+@@ -80,15 +82,53 @@ def main():
+     libs, assets = build/'apk-libs/arm64-v8a', build/'apk-assets/vulkan'
+     libs.mkdir(parents=True, exist_ok=True)
+     assets.mkdir(parents=True, exist_ok=True)
+-    run(ndk/'toolchains/llvm/prebuilt'/('darwin-x86_64' if os.uname().sysname == 'Darwin' else 'linux-x86_64')/'bin/llvm-strip',
++    host = 'windows-x86_64' if os.name == 'nt' else 'darwin-x86_64' if os.uname().sysname == 'Darwin' else 'linux-x86_64'
++    run(ndk/'toolchains/llvm/prebuilt'/host/('bin/llvm-strip.exe' if os.name == 'nt' else 'bin/llvm-strip'),
+         '--strip-unneeded', '-o', libs/'libmain.so', build/'libmain.so')
+     for source in [deps/'sdl2-android/lib/libSDL2.so', deps/'openal-android/libopenal.so', deps/'oxr/jni/arm64-v8a/libopenxr_loader.so']:
+         shutil.copy2(source, libs/source.name)
+     shutil.copy2(pack, assets/'game.lvsp')
+-    shutil.copy2(build/'lindberghrecomp/src/renderer/vulkan/fixed-pack/fixed.lvsp', assets/'fixed.lvsp')
++    fixed = os.environ.get('LINDBERGH_FIXED_PACK') or build/'lindberghrecomp/src/renderer/vulkan/fixed-pack/fixed.lvsp'
++    shutil.copy2(fixed, assets/'fixed.lvsp')
+     seed=assets/'pipelines.lvpr'
+     if args.pipeline_recipes:shutil.copy2(args.pipeline_recipes,seed)
+     elif seed.exists():seed.unlink() # never retain an earlier invocation's seed
++    # the game itself, as assets at the APK's asset root (game/, game.files,
++    # game.id: where android_main.c and the activity look), or none
++    shutil.rmtree(assets/'game',ignore_errors=True)
++    for name in ('game.files','game.id'):(assets/name).unlink(missing_ok=True)
++    renderer_assets,assets=assets,assets.parent
++    shutil.rmtree(assets/'game',ignore_errors=True)
++    for name in ('game.files','game.id'):(assets/name).unlink(missing_ok=True)
++    if args.with_game:
++        conf=(root/'games'/args.game/'game.conf').read_text()
++        parts=shlex.split(next(l for l in conf.splitlines() if l.startswith('GAME_PARTS=')).split('=',1)[1],comments=True)[0].split()
++        skip={'lindbergh_nvram.bin','lindbergh.ini','env.txt','vr.cfg','thumbs.db','picasa.ini'}
++        listed=[]
++        for part in parts:
++            source=args.with_game if part=='.' else args.with_game/part
++            for f in sorted(source.rglob('*')):
++                rel=f.relative_to(args.with_game).as_posix()
++                if not f.is_file() or f.name.lower() in skip or f.suffix in ('.ppm','.pgm','.log','.scc','.gz') or \
++                   any(p.startswith(('.','_')) for p in rel.split('/')) or f.name.endswith('~'):continue
++                target=assets/'game'/rel;target.parent.mkdir(parents=True,exist_ok=True)
++                shutil.copy2(f,target);listed.append((rel,f.stat().st_size))
++        # the executable the code came from must be the one under its usual
++        # name: the game folder may hold it under another (hod4M.elf as
++        # hod4Ms_HD.elf), so the build's hash picks it from its folder
++        sha_name=next(shlex.split(l,comments=True)[0].split('=',1)[1] for l in conf.splitlines() if l.startswith('SHA_FILE='))
++        want=(root/'games'/args.game/'generated'/sha_name).read_text().strip()
++        exe=next((r for r,_ in listed if r.rsplit('/',1)[-1]==sha_name[:-len('.sha256')]),None)
++        if exe and hashlib.sha256((assets/'game'/exe).read_bytes()).hexdigest()!=want:
++            match=next((f for f in (args.with_game/exe).parent.iterdir() if f.is_file() and f.stat().st_size<512<<20 and
++                        hashlib.sha256(f.read_bytes()).hexdigest()==want),None)
++            if not match:parser.error(f'no file in {(args.with_game/exe).parent} has the SHA-256 {want} the port needs as {exe}')
++            print('bundling',match.name,'as',exe);shutil.copy2(match,assets/'game'/exe)
++            listed=[(r,(assets/'game'/r).stat().st_size) for r,_ in listed]
++        (assets/'game.files').write_text(''.join(r+'\n' for r,_ in listed),newline='\n')
++        (assets/'game.id').write_text(hashlib.sha256(''.join(f'{n} {r}\n' for r,n in listed).encode()).hexdigest()[:16],newline='\n')
++        print('bundling',len(listed),'game files,',sum(n for _,n in listed)>>20,'MB')
++    assets=renderer_assets
+     driver_cache=assets/'pipelines.bin'
+     if args.pipeline_cache:shutil.copy2(args.pipeline_cache,driver_cache)
+     elif driver_cache.exists():driver_cache.unlink()
+@@ -113,7 +153,11 @@ def main():
+         parts = (version.split('-')[0].split('.')+['0','0'])[:3]
+         release = ['-PnativeRelease=true', '-PappVersionName='+version,
+                    '-PappVersionCode='+str(int(parts[0])*10000+int(parts[1])*100+int(parts[2]))]
+-    run(root/'quest/gradlew', '-p', root/'quest', ':'+args.game+':assemble'+kind.capitalize(),
++    gradle = ([Path(env['JAVA_HOME'])/'bin/java.exe', '-cp', root/'quest/gradle/wrapper/gradle-wrapper.jar',
++               'org.gradle.wrapper.GradleWrapperMain'] if os.name == 'nt' else [root/'quest/gradlew'])
++    # the game's gigabytes as assets need a bigger Gradle heap to compress
++    if args.with_game:gradle=[*gradle,'-Dorg.gradle.jvmargs=-Xmx12g -XX:MaxMetaspaceSize=1g']
++    run(*gradle, '-p', root/'quest', ':'+args.game+':assemble'+kind.capitalize(),
+         *([] if args.gradle_online else ['--offline']),
+         '-PnativeRenderer=vulkan', '-PnativeLibsDir='+str(libs.parent), '-PnativeAssetsDir='+str(assets.parent),
+         '-PsdlJavaDir='+str(deps/'SDL2-2.32.10/android-project/app/src/main/java'),
