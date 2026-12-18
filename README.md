@@ -1,4 +1,4 @@
-# The House of the Dead 4 VR, modded by RionRage (v0.4.7)
+# The House of the Dead 4 VR, modded by RionRage (v0.9)
 
 A modded build of the native Meta Quest / Steam Frame port of Sega's
 *The House of the Dead 4* (Lindbergh arcade, 2005), from
@@ -6,6 +6,9 @@ A modded build of the native Meta Quest / Steam Frame port of Sega's
 
 **Made for the Steam Frame, where it plays at its best. It also runs great on
 the Meta Quest 3.**
+
+**Status:** stable. Runs smoothly at the game's full 60 fps, with no
+known issues.
 
 **The game itself is not included.** The APK holds the port: the game's code
 recompiled to run natively on the headset, plus the VR host. You need your own
@@ -43,7 +46,7 @@ Install the APK with FramePort, and put the game files in the
    [SideQuest](https://sidequestvr.com) or:
 
    ```
-   adb install -r HouseOfTheDead4VR-RionRage-v0.4.7-quest.apk
+   adb install -r HouseOfTheDead4VR-RionRage-v0.9-quest.apk
    ```
 
 2. Copy your game's `elf`, `fs` and `drv` folders to the headset's shared
