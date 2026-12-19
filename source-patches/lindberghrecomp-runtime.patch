@@ -407,6 +407,44 @@ index 65f5084..5c0431c 100644
      } vr;
  } LgGameProfile;
  
+diff --git a/src/runtime/hle_gl_posix.c b/src/runtime/hle_gl_posix.c
+index 0eeb12e..2b49a73 100644
+--- a/src/runtime/hle_gl_posix.c
++++ b/src/runtime/hle_gl_posix.c
+@@ -163,6 +163,24 @@ static void h_glBindBufferARB(CPU *c)
+     glBindBuffer(target, A32(1));
+ }
+ 
++/* Deleting a bound buffer unbinds it (GL rule). Without this the binding
++ * above stays stale, so the next array pointer - a guest address - is passed
++ * through as a buffer offset while the renderer, which did unbind, reads it
++ * as a host pointer and stops (HOTD4: the stage 2 load). */
++static void h_glDeleteBuffersARB(CPU *c)
++{
++    GLsizei n = (GLsizei)A32(0);
++    uint32_t ids = A32(1);
++    if (n > 0 && ids) {
++        GLuint *slots[4] = { &g_bound_array, &g_bound_element, &g_bound_pack, &g_bound_unpack };
++        for (GLsizei i = 0; i < n; i++) {
++            GLuint name = rd32(ids + 4u * (uint32_t)i);
++            for (int s = 0; s < 4; s++) if (name && *slots[s] == name) *slots[s] = 0;
++        }
++    }
++    glDeleteBuffers(n, (const GLuint *)GP(ids));
++}
++
+ /* glMultiDrawElements: `indices` is an array of pointers - 32-bit guest
+  * values here, 64-bit host pointers (or buffer offsets) to the driver. */
+ static void h_glMultiDrawElements(CPU *c)
+@@ -870,6 +888,8 @@ void hle_register_gl(void)
+     /* the core names reach the same bookkeeping, or a buffer bound through
+      * glBindBuffer leaves every pointer argument after it misread */
+     gl_bind_named("glBindBuffer", h_glBindBufferARB);
++    hle_bind("glDeleteBuffersARB", h_glDeleteBuffersARB); gl_bind_named("glDeleteBuffersARB", h_glDeleteBuffersARB);
++    gl_bind_named("glDeleteBuffers", h_glDeleteBuffersARB);
+     gl_bind_named("glMapBuffer", h_glMapBufferARB);
+     gl_bind_named("glUnmapBuffer", h_glUnmapBufferARB);
+     hle_bind("glMultiDrawElements", h_glMultiDrawElements);
 diff --git a/src/runtime/hle_sega.c b/src/runtime/hle_sega.c
 index 5821ca6..a362011 100644
 --- a/src/runtime/hle_sega.c
@@ -505,7 +543,7 @@ index 099f587..02bd030 100644
  void       host_audio_toggle_mute(void);
  int        host_input_pop(HostInput *out);
 diff --git a/src/runtime/vulkan_guest.cpp b/src/runtime/vulkan_guest.cpp
-index 99bb39f..b6e7680 100644
+index 99bb39f..214e136 100644
 --- a/src/runtime/vulkan_guest.cpp
 +++ b/src/runtime/vulkan_guest.cpp
 @@ -46,6 +46,8 @@ extern "C" {
@@ -719,21 +757,25 @@ index 99bb39f..b6e7680 100644
    const GLint wrap=o.rect?GL_CLAMP_TO_EDGE:GL_REPEAT;
    info.u=wrap_mode(param(GL_TEXTURE_WRAP_S,wrap));info.v=wrap_mode(param(GL_TEXTURE_WRAP_T,wrap));
    info.compare=shadow;info.compare_op=VkCompareOp(param(GL_TEXTURE_COMPARE_FUNC,GL_LEQUAL)-GL_NEVER);
-@@ -3655,6 +3692,13 @@ bool stereo_packet(DrawPacket &packet,GLint first,GLsizei count,const std::vecto
+@@ -3655,8 +3692,16 @@ bool stereo_packet(DrawPacket &packet,GLint first,GLsizei count,const std::vecto
    // windows over its panels): it goes on the HUD's screen with the rest of
    // the 2D. Over a world it stays a full-eye fill (a fade, a flash).
    if(kind==LG_STEREO_FILL&&!facts.perspective&&!state.world_draws&&state.bound_framebuffer)kind=LG_STEREO_HUD;
+-  const bool raw_perspective=lg_stereo_is_perspective(p.data());
 +  // A full-eye fill (a fade to black, a flash) blacks out the whole view in
 +  // the headset; a game may keep only some (HOTD4: when hit or grabbed).
-+  if(kind==LG_STEREO_FILL&&!host_fill_shown()) {
++  // Only over a world: a movie (the boot intro) or a 2D screen is the picture.
+   const bool movie=texture!=state.texture_objects.end()&&texture->second.movie;
++  if(kind==LG_STEREO_FILL&&!host_fill_shown()&&!movie&&state.world_draws) {
 +    static unsigned dropped,last;++dropped;
 +    if(g_frame-last>=300){last=g_frame;std::fprintf(stderr,"[vulkan] full-screen fills dropped: %u\n",dropped);dropped=0;}
 +    return true;
 +  }
-   const bool raw_perspective=lg_stereo_is_perspective(p.data());
-   const bool movie=texture!=state.texture_objects.end()&&texture->second.movie;
++  const bool raw_perspective=lg_stereo_is_perspective(p.data());
    // Movie/HUD layers hide their black backing with depth, so they take the
-@@ -3679,10 +3723,21 @@ bool stereo_packet(DrawPacket &packet,GLint first,GLsizei count,const std::vecto
+   // HUD transform (Z/W and XY): the 4:3 picture sits on the virtual screen at
+   // the same size as the HUD drawn over it. Stretching it across the whole eye
+@@ -3679,10 +3724,21 @@ bool stereo_packet(DrawPacket &packet,GLint first,GLsizei count,const std::vecto
        if(hide)return true;
      }
      if(!raw_perspective || (state.world_draws && !movie))packet.raster.depth_write=false;

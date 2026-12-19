@@ -14,7 +14,7 @@ if (Test-Path "$a\pipelines.lvpr") { $extra += @('--pipeline-recipes', "$a\pipel
 if (Test-Path "$a\pipelines.bin") { $extra += @('--pipeline-cache', "$a\pipelines.bin") }
 if ($WithGame) { $extra += @('--with-game', $WithGame) }
 $apk = @{ hotd4 = 'HouseOfTheDead4VR'; hotd4sp = 'HouseOfTheDead4SpecialVR' }[$Game]
-python "$root\quest\build_vulkan.py" $Game --sdk $sdk --deps D:\Games\_builders\deps --jobs 16 --gradle-online --release v0.9 `
+python "$root\quest\build_vulkan.py" $Game --sdk $sdk --deps D:\Games\_builders\deps --jobs 16 --gradle-online --release v0.9.2 `
     --shader-pack "$a\game.lvsp" --gl-headers-root D:\Games\_builders\deps\gl-headers @extra `
     --output "D:\Games\_builders\frame\custom\$apk-custom$(if ($WithGame) { '-with-game' }).apk"
 if ($LASTEXITCODE) { throw "build failed" }

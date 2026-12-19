@@ -1,4 +1,4 @@
-# The House of the Dead 4 VR, modded by RionRage (v0.9)
+# The House of the Dead 4 VR, modded by RionRage (v0.9.2)
 
 A modded build of the native Meta Quest / Steam Frame port of Sega's
 *The House of the Dead 4* (Lindbergh arcade, 2005), from
@@ -32,8 +32,9 @@ copy of the arcade game.
 - **Shake the gun** to get zombies off you when you're grabbed.
 - **No distracting post effects** (glare, blur, full-screen fades) in normal
   play. They stay on when you're hit or grabbed, and in cutscenes.
-- Fixes: a crash when stage 2 loads, a crash on the first shot, and
-  cutscenes going black between camera cuts.
+- Fixes: a crash when a stage ends and the next one loads (tested through
+  the stage 1 boss into stage 2), a crash on the first shot, cutscenes going
+  black between camera cuts, and a black intro movie at boot.
 
 ## Install on Steam Frame
 
@@ -46,7 +47,7 @@ Install the APK with FramePort, and put the game files in the
    [SideQuest](https://sidequestvr.com) or:
 
    ```
-   adb install -r HouseOfTheDead4VR-RionRage-v0.9-quest.apk
+   adb install -r HouseOfTheDead4VR-RionRage-v0.9.2-quest.apk
    ```
 
 2. Copy your game's `elf`, `fs` and `drv` folders to the headset's shared
