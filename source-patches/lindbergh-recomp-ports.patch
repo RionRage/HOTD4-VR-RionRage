@@ -1,8 +1,8 @@
 diff --git a/games/hotd4/src/host.c b/games/hotd4/src/host.c
-index e2aaba9..f2064a2 100644
+index e2aaba9..4928603 100644
 --- a/games/hotd4/src/host.c
 +++ b/games/hotd4/src/host.c
-@@ -63,13 +63,155 @@ static void h_gun_accel(CPU *c)
+@@ -63,13 +63,182 @@ static void h_gun_accel(CPU *c)
      int pl = g_gun_adjust[1] && adj == g_gun_adjust[1] + 12;
      static unsigned left[2];
      if (host_cabinet_buttons() & (pl ? CAB_P2_RELOAD : CAB_P1_RELOAD)) left[pl] = 15;
@@ -27,7 +27,34 @@ index e2aaba9..f2064a2 100644
 +    g_shot_proc(c);
 +    if (!self) return;
 +    int pl = rd8(self + 0x34);
-+    host_gun_ammo(pl, rd32(self + 0x38) != 5 && (int32_t)rd32(self + 0x274) <= 0);
++    int32_t ammo = (int32_t)rd32(self + 0x274);
++    host_gun_ammo(pl, rd32(self + 0x38) != 5 && ammo <= 0);
++    /* the magazine refilled (ReloadProc sets +0x274 to the full +0x278):
++     * the headset glows the gun and pulses it twice, a clip going in */
++    static int32_t last[2] = { -1, -1 };
++    if (pl >= 0 && pl < 2) {
++        if (last[pl] >= 0 && ammo > last[pl] && ammo == (int32_t)rd32(self + 0x278)) host_gun_reloaded(pl);
++        last[pl] = ammo;
++    }
++}
++
++/* No reload hands. CPlayer::AcrInit (this its stack argument) builds the
++ * player's 2D animations (AckTrunk): the magazine's bullets (+0xd90) and the
++ * hands pushing a clip into the gun (+0xd98) that ReloadProc plays each
++ * reload. On the 2D layer, held before the face, they follow the head around.
++ * Every use of +0xd98 tests it first, so after AcrInit it is cleared and never
++ * played: the headset's own gun glows and pulses instead (as in the Special,
++ * whose slot is +0xd10). LINDBERGH_RELOAD_HANDS=1 keeps them. */
++static void (*g_acr_init)(CPU *);
++static void h_acr_init(CPU *c)
++{
++    uint32_t self = A32(0);
++    push32(c, 0xDEADBEEFu);
++    g_acr_init(c);
++    if (self && rd32(self + 0xd98)) {
++        wr32(self + 0xd98, 0);
++        fprintf(stderr, "[hotd4] reload hands removed (player at %#x)\n", self);
++    }
 +}
 +
 +/* Post effects in the headset. Glare, blur, depth of field, sepia and the
@@ -159,7 +186,7 @@ index e2aaba9..f2064a2 100644
  /* GetSpriteResolution(&w, &h) -> screen ratio. The game lays its 2D out for
   * two monitors only: the cabinet's 1280x768 (ratio 2) and 640x480 (every
   * other shape, positions in 640x480 pixels). It then converts those with the
-@@ -118,6 +260,12 @@ static const LgGameProfile k_profile = {
+@@ -118,6 +287,14 @@ static const LgGameProfile k_profile = {
          /* GL on its own thread: in play the game thread is the limit (85-100%
           * of a core, the GPU 40-60% busy), a third of it the GL calls */
          .gl_thread = 1,
@@ -169,10 +196,12 @@ index e2aaba9..f2064a2 100644
 +         * than hung in the world before the player's face. */
 +        .hud_lens = 1.8107f,
 +        .hud_over_world = 1,
++        /* two guns: player 1 (red) in the left hand, player 2 (blue) in the right */
++        .dual_p1_left = 1,
      },
  };
  
-@@ -161,6 +309,44 @@ int main(int argc, char **argv)
+@@ -161,6 +338,49 @@ int main(int argc, char **argv)
          fprintf(stderr, "[hotd4] aim: the gun is where the pointer is\n");
      if (guest_override("_Z16GetAdjstGunAccelPfS_ttP23GunAccelAdjustValueType", h_gun_accel))
          fprintf(stderr, "[hotd4] reload: the reload input shakes the gun\n");
@@ -211,6 +240,11 @@ index e2aaba9..f2064a2 100644
 +            fprintf(stderr, "[hotd4] test: boss killed %u s after it appears%s\n", g_test_boss_frames / 60u, g_test_god ? ", no damage" : "");
 +        if (hook("_ZN8CGameMgr4MainEv", &g_gm_main, h_gm_main) && g_test_clear_frames)
 +            fprintf(stderr, "[hotd4] test: stage 1 clears %u s into it\n", g_test_clear_frames / 60u);
++    }
++    {
++        const char *v = getenv("LINDBERGH_RELOAD_HANDS");
++        if (!(v && *v == '1') && hook("_ZN7CPlayer7AcrInitEv", &g_acr_init, h_acr_init))
++            fprintf(stderr, "[hotd4] no reload hands: the gun glows and pulses on a reload\n");
 +    }
 +    if (hook("_Z20PlMgr_GetDiamantePtrv", &g_diamante, h_diamante))
 +        fprintf(stderr, "[hotd4] shot flashes follow the mod menu\n");

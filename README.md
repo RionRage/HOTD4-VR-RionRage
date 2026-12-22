@@ -1,4 +1,4 @@
-# The House of the Dead 4 VR, modded by RionRage (v0.9.2)
+# The House of the Dead 4 VR, modded by RionRage (v1.0)
 
 A modded build of the native Meta Quest / Steam Frame port of Sega's
 *The House of the Dead 4* (Lindbergh arcade, 2005), from
@@ -7,8 +7,11 @@ A modded build of the native Meta Quest / Steam Frame port of Sega's
 **Made for the Steam Frame, where it plays at its best. It also runs great on
 the Meta Quest 3.**
 
-**Status:** stable. Runs smoothly at the game's full 60 fps, with no
-known issues.
+**This is a standalone VR app (an APK) that runs on the headset itself.** No PC
+is needed to play.
+
+**Known issue:** the reflective metal floor in stage 1 looks wrong and can
+flicker. If the frame rate drops, pick a lower resolution in the mod menu.
 
 **The game itself is not included.** The APK holds the port: the game's code
 recompiled to run natively on the headset, plus the VR host. You need your own
@@ -27,6 +30,11 @@ copy of the arcade game.
     Point outside it and pull the trigger to reload.
   - *Shot flashes*: the red/blue flashes where shots land, hidden by default.
   - *Texture filtering*: anisotropic Off / 2x / 4x / 8x (default) / 16x.
+  - *Resolution*: a new "Headset's own" choice renders at the headset's native
+    size.
+- **Reloads you can feel:** the gun flashes hot orange, with two hard rumbles
+  like a clip going in. The game's floating reload arms and gun are gone.
+- **Two guns:** player 1 is the left hand and player 2 is the right.
 - **Automatic reload** when the gun is empty, and holding the trigger keeps
   firing after a reload.
 - **Shake the gun** to get zombies off you when you're grabbed.
@@ -47,7 +55,7 @@ Install the APK with FramePort, and put the game files in the
    [SideQuest](https://sidequestvr.com) or:
 
    ```
-   adb install -r HouseOfTheDead4VR-RionRage-v0.9.2-quest.apk
+   adb install -r HouseOfTheDead4VR-RionRage-v1.0-quest.apk
    ```
 
 2. Copy your game's `elf`, `fs` and `drv` folders to the headset's shared
