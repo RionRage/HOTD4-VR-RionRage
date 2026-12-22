@@ -1,5 +1,9 @@
 # The House of the Dead 4 VR, modded by RionRage (v1.0)
 
+**Looking for *The House of the Dead 4 Special VR*?** It is a separate app:
+[read about it](special/README.md) or
+[download it](https://github.com/RionRage/HOTD4-VR-RionRage/releases/tag/special-v1.0).
+
 A modded build of the native Meta Quest / Steam Frame port of Sega's
 *The House of the Dead 4* (Lindbergh arcade, 2005), from
 [lindbergh-recomp-ports](https://github.com/lialan/lindbergh-recomp-ports).

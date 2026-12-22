@@ -1,0 +1,228 @@
+diff --git a/games/hotd4sp/src/host.c b/games/hotd4sp/src/host.c
+index 522522f..99c3e9e 100644
+--- a/games/hotd4sp/src/host.c
++++ b/games/hotd4sp/src/host.c
+@@ -129,6 +129,101 @@ static void h_get_target(CPU *c)
+     c->eax = ok;
+ }
+ 
++/* Automatic reload. CPlayer::ShotProc (this in eax), matched against the
++ * original game's: the magazine is the int at +0x2d4 (HOTD4: +0x274), the
++ * player's number the byte at +0x34, and weapon mode 5 (+0x38) never runs
++ * dry. An empty magazine is reported so the runtime shakes that gun. */
++#define SHOT_PROC 0x081922ceu
++static void (*g_shot_proc)(CPU *);
++static void h_shot_proc(CPU *c)
++{
++    uint32_t self = c->eax;
++    push32(c, 0xDEADBEEFu);             /* the return slot its ret pops */
++    g_shot_proc(c);
++    if (!self) return;
++    unsigned pl = rd8(self + 0x34);
++    int32_t ammo = (int32_t)rd32(self + 0x2d4);
++    host_gun_ammo(pl, rd32(self + 0x38) != 5 && ammo <= 0);
++    /* the magazine refilled (ReloadProc sets +0x2d4 to the full +0x2d8):
++     * the headset glows the gun and pulses it twice, a clip going in */
++    static int32_t last[2] = { -1, -1 };
++    if (pl < 2) {
++        if (last[pl] >= 0 && ammo > last[pl] && ammo == (int32_t)rd32(self + 0x2d8)) host_gun_reloaded((int)pl);
++        last[pl] = ammo;
++    }
++}
++
++/* The red (P1) and blue (P2) flash where a shot lands, drawn on the 2D
++ * layer. As in the original game, CPlayer::Shot asks the effect-system getter
++ * (HOTD4's PlMgr_GetDiamantePtr; here at 0x080749fe, the pointer at
++ * [[0x0a69f92c]+0xab4]) and skips the flash when its slot +0x10 is empty. The
++ * call from Shot (0x0819270c) was matched against the original's by the code
++ * around it. With the mod menu's "Shot flashes" off (the default), that one
++ * call gets a blank stand-in. */
++#define DIAMANTE_GET 0x080749feu
++#define SHOT_FLASH_RETURN 0x08192711u
++static void (*g_diamante)(CPU *);
++static void h_diamante(CPU *c)
++{
++    static void *blank;
++    if (rd32(c->esp - 4) == SHOT_FLASH_RETURN && !host_shot_flash()) {
++        if (!blank) blank = guest_alloc(0x40, 16);
++        if (blank) { memset(blank, 0, 0x40); RET(blank); return; }
++    }
++    push32(c, 0xDEADBEEFu);
++    g_diamante(c);
++}
++
++/* Shaking off a grab. Grabbed or pushed down, the game wants its swing input:
++ * CPlayer::SwingProc (0x08193f6c, matched against the original's) reads each
++ * player's swing flag and strength from the gun manager's input set - the
++ * cabinet's yellow swing switch, second switch byte's bit 6 - and on the
++ * screen a yellow button flashes. In the headset the controller's own shake
++ * (each swing a pulse, controller_input.cpp) sets them, as the original game's
++ * accelerometer does: CGunMgr::MainProc(this, INPUT_SET *, player) - eax,
++ * edx, ecx - fills the set each frame; after it, a shaken gun's set gets the
++ * flag (+0x14) and the strength the switch gives (+0x1c, 3.0). While either
++ * player is grabbed (CPlayerMgr +0x68) or pushed down (+0x88), the headset
++ * flashes SHAKE!! before the eyes. */
++#define GUN_MAIN_PROC 0x0817984au
++#define PLAYER_MGR    0x0a69f92cu
++static void (*g_gun_main)(CPU *);
++static void h_gun_main(CPU *c)
++{
++    uint32_t set = c->edx, player = c->ecx & 0xff;
++    push32(c, 0xDEADBEEFu);
++    g_gun_main(c);
++    if (set && player < 2 && host_gun_shaking((int)player)) {
++        const float strength = 3.0f; uint32_t bits; memcpy(&bits, &strength, 4);
++        wr32(set + 0x14, 1);
++        wr32(set + 0x1c, bits);
++    }
++    if (player == 0) {
++        uint32_t mgr = rd32(PLAYER_MGR);
++        if (mgr && (rd32(mgr + 0x68) || rd32(mgr + 0x88))) host_prompt("SHAKE!!");
++    }
++}
++
++/* No reload hands. CPlayer::AcrInit (0x0820d4ea, matched against the
++ * original's: this is its stack argument) builds the player's 2D animations
++ * (AckTrunk): the magazine's bullets (+0xd08) and the hands pushing a clip
++ * into the gun (+0xd10) that ReloadProc plays each reload. On the 2D layer,
++ * held before the face, they follow the head around. Every use of +0xd10
++ * tests it first, so after AcrInit it is cleared and never played: the
++ * headset's own gun glows and pulses instead. */
++#define ACR_INIT 0x0820d4eau
++static void (*g_acr_init)(CPU *);
++static void h_acr_init(CPU *c)
++{
++    uint32_t self = A32(0);
++    push32(c, 0xDEADBEEFu);
++    g_acr_init(c);
++    if (self && rd32(self + 0xd10)) {
++        wr32(self + 0xd10, 0);
++        fprintf(stderr, "[hotd4sp] reload hands removed (player at %#x)\n", self);
++    }
++}
++
+ /* What the runtime needs to know about this game (game_profile.h). */
+ static const LgGameProfile k_profile = {
+     .title = "The House of the Dead 4 Special",
+@@ -156,6 +251,12 @@ static const LgGameProfile k_profile = {
+         /* its 2D - HUD, subtitles, the path choice's boxes - is quads hung
+          * before a 45-degree, 4:3 camera of its own (the world's is 1.954) */
+         .hud_lens = 1.8107f,
++        /* its head-locked screen sat high in the view: held 10 degrees below
++         * eye level, the middle of where the eye rests (the menu's HUD
++         * position moves it from there) */
++        .hud_pitch_base = -10.0f,
++        /* two guns: the left one player 1, as the cabinet's guns stand */
++        .dual_p1_left = 1,
+     },
+ };
+ 
+@@ -200,6 +301,26 @@ int main(int argc, char **argv)
+     }
+     if (guest_override("_Z14GetAdjstGunPosPhS_ttP18GunAdjustValueTypei", h_gun_pos))
+         fprintf(stderr, "[hotd4sp] aim: the gun is where the pointer is\n");
++    {
++        extern void (*dispatch_lifted(uint32_t va))(CPU *);
++        if ((g_shot_proc = dispatch_lifted(SHOT_PROC)) && guest_override_va("CPlayer::ShotProc", SHOT_PROC, h_shot_proc))
++            fprintf(stderr, "[hotd4sp] automatic reload: an empty gun is shaken\n");
++    }
++    {
++        extern void (*dispatch_lifted(uint32_t va))(CPU *);
++        if ((g_diamante = dispatch_lifted(DIAMANTE_GET)) && guest_override_va("PlMgr_GetDiamantePtr", DIAMANTE_GET, h_diamante))
++            fprintf(stderr, "[hotd4sp] shot flashes follow the mod menu\n");
++    }
++    {
++        extern void (*dispatch_lifted(uint32_t va))(CPU *);
++        if ((g_gun_main = dispatch_lifted(GUN_MAIN_PROC)) && guest_override_va("CGunMgr::MainProc", GUN_MAIN_PROC, h_gun_main))
++            fprintf(stderr, "[hotd4sp] a shake of the gun is the swing switch (grabs), SHAKE!! shown\n");
++    }
++    {
++        extern void (*dispatch_lifted(uint32_t va))(CPU *);
++        if ((g_acr_init = dispatch_lifted(ACR_INIT)) && guest_override_va("CPlayer::AcrInit", ACR_INIT, h_acr_init))
++            fprintf(stderr, "[hotd4sp] no reload hands: the gun glows and pulses on a reload\n");
++    }
+ 
+     CPU cpu;
+     guest_init_cpu(&cpu);
+diff --git a/quest/build_vulkan.py b/quest/build_vulkan.py
+index 6581aa1..18dd54e 100644
+--- a/quest/build_vulkan.py
++++ b/quest/build_vulkan.py
+@@ -40,6 +40,8 @@ def main():
+     parser.add_argument('--release',metavar='VERSION',help="a release (a tag like v0.4.0): the app's own package ID, release-signed "
+                         "(<KEY>_KEYSTORE, as quest/build.sh), versioned; it installs over the OpenGL app")
+     parser.add_argument('--output',type=Path,help='where the APK goes (default: in the build directory)')
++    parser.add_argument('--with-game',type=Path,metavar='FOLDER',help="put your game folder inside the APK (as quest/build.sh --with-game): "
++                        "it unpacks on the first start. That APK holds the game's files: keep it to yourself")
+     parser.add_argument('--gradle-online',action='store_true',help="let Gradle download what it lacks (CI); default offline")
+     args = parser.parse_args()
+     if args.jobs < 1: parser.error('--jobs must be positive')
+@@ -80,15 +82,53 @@ def main():
+     libs, assets = build/'apk-libs/arm64-v8a', build/'apk-assets/vulkan'
+     libs.mkdir(parents=True, exist_ok=True)
+     assets.mkdir(parents=True, exist_ok=True)
+-    run(ndk/'toolchains/llvm/prebuilt'/('darwin-x86_64' if os.uname().sysname == 'Darwin' else 'linux-x86_64')/'bin/llvm-strip',
++    host = 'windows-x86_64' if os.name == 'nt' else 'darwin-x86_64' if os.uname().sysname == 'Darwin' else 'linux-x86_64'
++    run(ndk/'toolchains/llvm/prebuilt'/host/('bin/llvm-strip.exe' if os.name == 'nt' else 'bin/llvm-strip'),
+         '--strip-unneeded', '-o', libs/'libmain.so', build/'libmain.so')
+     for source in [deps/'sdl2-android/lib/libSDL2.so', deps/'openal-android/libopenal.so', deps/'oxr/jni/arm64-v8a/libopenxr_loader.so']:
+         shutil.copy2(source, libs/source.name)
+     shutil.copy2(pack, assets/'game.lvsp')
+-    shutil.copy2(build/'lindberghrecomp/src/renderer/vulkan/fixed-pack/fixed.lvsp', assets/'fixed.lvsp')
++    fixed = os.environ.get('LINDBERGH_FIXED_PACK') or build/'lindberghrecomp/src/renderer/vulkan/fixed-pack/fixed.lvsp'
++    shutil.copy2(fixed, assets/'fixed.lvsp')
+     seed=assets/'pipelines.lvpr'
+     if args.pipeline_recipes:shutil.copy2(args.pipeline_recipes,seed)
+     elif seed.exists():seed.unlink() # never retain an earlier invocation's seed
++    # the game itself, as assets at the APK's asset root (game/, game.files,
++    # game.id: where android_main.c and the activity look), or none
++    shutil.rmtree(assets/'game',ignore_errors=True)
++    for name in ('game.files','game.id'):(assets/name).unlink(missing_ok=True)
++    renderer_assets,assets=assets,assets.parent
++    shutil.rmtree(assets/'game',ignore_errors=True)
++    for name in ('game.files','game.id'):(assets/name).unlink(missing_ok=True)
++    if args.with_game:
++        conf=(root/'games'/args.game/'game.conf').read_text()
++        parts=shlex.split(next(l for l in conf.splitlines() if l.startswith('GAME_PARTS=')).split('=',1)[1],comments=True)[0].split()
++        skip={'lindbergh_nvram.bin','lindbergh.ini','env.txt','vr.cfg','thumbs.db','picasa.ini'}
++        listed=[]
++        for part in parts:
++            source=args.with_game if part=='.' else args.with_game/part
++            for f in sorted(source.rglob('*')):
++                rel=f.relative_to(args.with_game).as_posix()
++                if not f.is_file() or f.name.lower() in skip or f.suffix in ('.ppm','.pgm','.log','.scc','.gz') or \
++                   any(p.startswith(('.','_')) for p in rel.split('/')) or f.name.endswith('~'):continue
++                target=assets/'game'/rel;target.parent.mkdir(parents=True,exist_ok=True)
++                shutil.copy2(f,target);listed.append((rel,f.stat().st_size))
++        # the executable the code came from must be the one under its usual
++        # name: the game folder may hold it under another (hod4M.elf as
++        # hod4Ms_HD.elf), so the build's hash picks it from its folder
++        sha_name=next(shlex.split(l,comments=True)[0].split('=',1)[1] for l in conf.splitlines() if l.startswith('SHA_FILE='))
++        want=(root/'games'/args.game/'generated'/sha_name).read_text().strip()
++        exe=next((r for r,_ in listed if r.rsplit('/',1)[-1]==sha_name[:-len('.sha256')]),None)
++        if exe and hashlib.sha256((assets/'game'/exe).read_bytes()).hexdigest()!=want:
++            match=next((f for f in (args.with_game/exe).parent.iterdir() if f.is_file() and f.stat().st_size<512<<20 and
++                        hashlib.sha256(f.read_bytes()).hexdigest()==want),None)
++            if not match:parser.error(f'no file in {(args.with_game/exe).parent} has the SHA-256 {want} the port needs as {exe}')
++            print('bundling',match.name,'as',exe);shutil.copy2(match,assets/'game'/exe)
++            listed=[(r,(assets/'game'/r).stat().st_size) for r,_ in listed]
++        (assets/'game.files').write_text(''.join(r+'\n' for r,_ in listed),newline='\n')
++        (assets/'game.id').write_text(hashlib.sha256(''.join(f'{n} {r}\n' for r,n in listed).encode()).hexdigest()[:16],newline='\n')
++        print('bundling',len(listed),'game files,',sum(n for _,n in listed)>>20,'MB')
++    assets=renderer_assets
+     driver_cache=assets/'pipelines.bin'
+     if args.pipeline_cache:shutil.copy2(args.pipeline_cache,driver_cache)
+     elif driver_cache.exists():driver_cache.unlink()
+@@ -113,7 +153,11 @@ def main():
+         parts = (version.split('-')[0].split('.')+['0','0'])[:3]
+         release = ['-PnativeRelease=true', '-PappVersionName='+version,
+                    '-PappVersionCode='+str(int(parts[0])*10000+int(parts[1])*100+int(parts[2]))]
+-    run(root/'quest/gradlew', '-p', root/'quest', ':'+args.game+':assemble'+kind.capitalize(),
++    gradle = ([Path(env['JAVA_HOME'])/'bin/java.exe', '-cp', root/'quest/gradle/wrapper/gradle-wrapper.jar',
++               'org.gradle.wrapper.GradleWrapperMain'] if os.name == 'nt' else [root/'quest/gradlew'])
++    # the game's gigabytes as assets need a bigger Gradle heap to compress
++    if args.with_game:gradle=[*gradle,'-Dorg.gradle.jvmargs=-Xmx12g -XX:MaxMetaspaceSize=1g']
++    run(*gradle, '-p', root/'quest', ':'+args.game+':assemble'+kind.capitalize(),
+         *([] if args.gradle_online else ['--offline']),
+         '-PnativeRenderer=vulkan', '-PnativeLibsDir='+str(libs.parent), '-PnativeAssetsDir='+str(assets.parent),
+         '-PsdlJavaDir='+str(deps/'SDL2-2.32.10/android-project/app/src/main/java'),
